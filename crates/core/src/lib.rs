@@ -1,0 +1,19 @@
+//! UI-independent core of wincom: directory listing, sorting, file operations, configuration.
+pub mod autostart;
+pub mod checksum;
+pub mod config;
+pub mod drives;
+pub mod entry;
+pub mod filetype;
+pub mod fsx;
+pub mod links;
+pub mod mask;
+pub mod openwith;
+pub mod ops;
+pub mod props;
+pub mod queue;
+pub mod rename;
+pub mod search;
+pub mod sizes;
+pub mod viewer;
+pub mod watch;

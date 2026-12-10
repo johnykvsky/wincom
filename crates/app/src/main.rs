@@ -1,0 +1,895 @@
+mod actions;
+mod checksum;
+mod cli;
+mod dialogs;
+mod input;
+mod ipc;
+mod keys;
+mod launch;
+mod menus;
+mod multiren;
+mod ops_ui;
+mod panel;
+mod props;
+mod search;
+#[cfg(test)]
+mod tests;
+mod theme;
+mod tray;
+mod viewer;
+
+use dialogs::{InputKind, Modal};
+use eframe::egui::{self, Align2, Event, Key};
+use keys::{Action, Keymap};
+use menus::CtxMenu;
+use panel::{Panel, Tab};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use wincom_core::config::{Config, State, Theme};
+use wincom_core::entry::{Sort, SortKey};
+use wincom_core::mask::Mask;
+use wincom_core::ops::{self, Decision, OpKind, Progress};
+use wincom_core::queue::{self, JobState};
+
+struct App {
+    cfg: Config,
+    theme: Theme,
+    pal: theme::Pal,
+    keymap: Keymap,
+    panels: [Panel; 2],
+    active: usize,
+    quick: Option<String>,
+    modal: Option<Modal>,
+    queue: wincom_core::queue::Queue,
+    ops_window: bool,
+    /// quit was refused once because operations are running
+    quit_warned: bool,
+    last_poll: Instant,
+    theme_dirty: bool,
+    /// (panel index, text, select-all-on-first-frame) while a path bar is being edited
+    path_edit: Option<(usize, (String, bool))>,
+    drives: Vec<wincom_core::drives::Drive>,
+    viewers: Vec<viewer::ViewerWin>,
+    next_viewer: u64,
+    props: Option<props::PropsWin>,
+    checksum: Option<checksum::ChecksumWin>,
+    search: Option<search::SearchWin>,
+    rename: Option<multiren::RenameWin>,
+    pending_chmod: Option<Arc<std::sync::Mutex<Option<Vec<String>>>>>,
+    last_mask: String,
+    // conflict dialog state
+    conflict_key: Option<PathBuf>,
+    conflict_all: bool,
+    conflict_name: String,
+    tray: Option<tray::Tray>,
+    watcher: Option<wincom_core::watch::Watcher>,
+    ipc_rx: Option<std::sync::mpsc::Receiver<ipc::Msg>>,
+    /// cached status-bar text: (path, mtime, size, text)
+    info: Option<(PathBuf, Option<std::time::SystemTime>, u64, String)>,
+    /// left panel's share of the width
+    split: f32,
+    ctx_menu: Option<CtxMenu>,
+    desktop_apps: Option<Vec<wincom_core::openwith::App>>,
+    last_watch_reload: Instant,
+    /// the user really wants to exit (as opposed to pressing the window's close button)
+    quitting: bool,
+    window_hidden: bool,
+    /// start minimized to the tray: hide on the first frame (eframe shows the window after it)
+    start_hidden: bool,
+}
+
+fn expand(s: &str, base: &Path) -> PathBuf {
+    expand_exact(s.trim(), base)
+}
+
+/// Like [`expand`] but keeps leading / trailing spaces (they can be part of a file name).
+fn expand_exact(s: &str, base: &Path) -> PathBuf {
+    let p = if s == "~" {
+        dirs::home_dir().unwrap_or_default()
+    } else if let Some(r) = s.strip_prefix("~/") {
+        dirs::home_dir().unwrap_or_default().join(r)
+    } else {
+        PathBuf::from(s)
+    };
+    if p.is_absolute() {
+        p
+    } else {
+        base.join(p)
+    }
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, reqs: Vec<cli::Req>, hidden: bool) -> App {
+        let (cfg, w0) = Config::load();
+        let mut warn: Vec<String> = w0.into_iter().collect();
+        let (theme, tw) = Theme::load(&cfg.theme);
+        warn.extend(tw);
+        let (keymap, kw) = Keymap::new(&cfg.keys);
+        let st = State::load();
+        let home = dirs::home_dir().unwrap_or_else(|| "/".into());
+        let mk = |paths: &Vec<String>, act: usize, view: &wincom_core::config::PanelView| {
+            let sort = Sort {
+                key: view.sort,
+                reverse: view.reverse,
+            };
+            let mut tabs: Vec<Tab> = paths
+                .iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .map(|p| Tab::new(p, cfg.show_hidden, sort))
+                .collect();
+            if tabs.is_empty() {
+                tabs.push(Tab::new(home.clone(), cfg.show_hidden, sort));
+            }
+            let active = act.min(tabs.len() - 1);
+            Panel {
+                tabs,
+                active,
+                view: view.clone(),
+            }
+        };
+        theme::apply(&cc.egui_ctx, &theme);
+        // egui's built-in Ctrl+Q would close the window; all shortcuts come from our own key map
+        cc.egui_ctx.options_mut(|o| o.quit_shortcuts.clear());
+        let mut app = App {
+            pal: theme::Pal::from(&theme.colors),
+            panels: [
+                mk(&st.left, st.left_active, &st.views[0]),
+                mk(&st.right, st.right_active, &st.views[1]),
+            ],
+            split: if (0.2..=0.8).contains(&st.split) {
+                st.split
+            } else {
+                0.5
+            },
+            active: st.active_panel.min(1),
+            cfg,
+            theme,
+            keymap,
+            quick: None,
+            modal: None,
+            queue: Default::default(),
+            ops_window: false,
+            quit_warned: false,
+            last_poll: Instant::now(),
+            theme_dirty: false,
+            path_edit: None,
+            drives: wincom_core::drives::list(),
+            viewers: vec![],
+            next_viewer: 0,
+            props: None,
+            checksum: None,
+            search: None,
+            rename: None,
+            pending_chmod: None,
+            last_mask: "*".into(),
+            conflict_key: None,
+            conflict_all: false,
+            conflict_name: String::new(),
+            ctx_menu: None,
+            desktop_apps: None,
+            ipc_rx: None,
+            info: None,
+            watcher: None,
+            last_watch_reload: Instant::now(),
+            tray: None,
+            quitting: false,
+            window_hidden: false,
+            start_hidden: false,
+        };
+        {
+            let c = cc.egui_ctx.clone();
+            app.watcher = wincom_core::watch::Watcher::new(move || c.request_repaint());
+        }
+        if app.cfg.tray {
+            app.tray = tray::start(cc.egui_ctx.clone());
+        }
+        if app.cfg.single_instance {
+            app.ipc_rx = ipc::serve(cc.egui_ctx.clone());
+        }
+        for r in &reqs {
+            app.open_req(r);
+        }
+        if hidden {
+            // the window was created invisible; without a tray there would be no way to get it back
+            app.start_hidden = app.tray.is_some();
+        }
+        warn.extend(kw);
+        if !warn.is_empty() {
+            app.modal = Some(Modal::Message {
+                title: "Configuration".into(),
+                msg: warn.join("\n"),
+            });
+        }
+        app
+    }
+
+    fn save_state(&self) {
+        let paths = |p: &Panel| {
+            p.tabs
+                .iter()
+                .map(|t| t.path.display().to_string())
+                .collect::<Vec<_>>()
+        };
+        State {
+            left: paths(&self.panels[0]),
+            right: paths(&self.panels[1]),
+            left_active: self.panels[0].active,
+            right_active: self.panels[1].active,
+            active_panel: self.active,
+            views: [self.panels[0].view.clone(), self.panels[1].view.clone()],
+            split: self.split,
+        }
+        .save();
+    }
+
+    fn tab(&mut self) -> &mut Tab {
+        self.panels[self.active].tab()
+    }
+    fn other_tab(&mut self) -> &mut Tab {
+        self.panels[1 - self.active].tab()
+    }
+    fn hidden(&self) -> bool {
+        self.cfg.show_hidden
+    }
+    fn cwd(&mut self) -> PathBuf {
+        self.tab().path.clone()
+    }
+
+    fn msg(&mut self, title: &str, msg: String) {
+        self.modal = Some(Modal::Message {
+            title: title.into(),
+            msg,
+        });
+    }
+
+    fn reload_all(&mut self) {
+        let h = self.hidden();
+        for p in &mut self.panels {
+            for t in &mut p.tabs {
+                t.start_reload(h, None);
+            }
+        }
+        // one shared wait, not one per tab
+        let deadline = Instant::now() + panel::QUICK_LOAD;
+        for p in &mut self.panels {
+            for t in &mut p.tabs {
+                t.wait_load(deadline);
+            }
+        }
+    }
+
+    /// Selected files, or the one under the cursor.
+    fn sources(&mut self) -> Vec<PathBuf> {
+        self.tab().sources()
+    }
+
+    fn go(&mut self, path: PathBuf, select: Option<String>) {
+        if !path.is_dir() {
+            return;
+        }
+        self.quick = None;
+        let h = self.hidden();
+        self.tab().navigate(path, select, h);
+    }
+
+    /// Navigates to a typed path; a file path opens its folder with the cursor on the file.
+    fn commit_path(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let p = expand(text, &self.cwd());
+        let p = std::fs::canonicalize(&p).unwrap_or(p);
+        if p.is_dir() {
+            self.go(p, None);
+        } else if p.exists() {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+            if let Some(parent) = p.parent() {
+                self.go(parent.to_path_buf(), name);
+            }
+        } else {
+            self.msg(
+                "Error",
+                format!("{}: no such file or directory", p.display()),
+            );
+        }
+    }
+
+    fn open_req(&mut self, r: &cli::Req) {
+        let p = std::fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone());
+        let (dir, select) = if p.is_dir() {
+            (p, None)
+        } else if p.exists() {
+            (
+                p.parent().map(Path::to_path_buf).unwrap_or_default(),
+                p.file_name().map(|n| n.to_string_lossy().into_owned()),
+            )
+        } else {
+            return self.msg(
+                "Error",
+                format!("{}: no such file or directory", r.path.display()),
+            );
+        };
+        let idx = match r.target {
+            cli::Target::Active => self.active,
+            cli::Target::Left => 0,
+            cli::Target::Right => 1,
+        };
+        let h = self.hidden();
+        let panel = &mut self.panels[idx];
+        match panel.tabs.iter().position(|t| t.path == dir) {
+            Some(i) => {
+                panel.active = i;
+                if let Some(n) = select {
+                    panel.tabs[i].reload(h, Some(n));
+                }
+            }
+            None => {
+                let mut t = Tab::new(dir, h, panel.sort());
+                if let Some(n) = select {
+                    t.reload(h, Some(n));
+                }
+                panel.tabs.push(t);
+                panel.active = panel.tabs.len() - 1;
+            }
+        }
+        self.active = idx;
+        self.quick = None;
+    }
+
+    /// Requests from later launches of wincom.
+    fn poll_ipc(&mut self, ctx: &egui::Context) {
+        let mut any = false;
+        while let Some(m) = self.ipc_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            any = true;
+            if let ipc::Msg::Open(r) = m {
+                self.open_req(&r);
+            }
+        }
+        if any {
+            self.show_window(ctx);
+        }
+    }
+
+    /// Type, permissions, owner, size and date of the file under the cursor.
+    fn status_text(&mut self) -> String {
+        let t = self.tab();
+        let Some(e) = t.current().cloned() else {
+            return String::new();
+        };
+        if e.is_parent {
+            return "Parent directory".into();
+        }
+        let path = e.path_in(&t.path);
+        if let Some((p, m, s, text)) = &self.info {
+            if *p == path && *m == e.mtime && *s == e.size {
+                return text.clone();
+            }
+        }
+        let kind = wincom_core::filetype::describe(&path);
+        let mut parts = vec![
+            e.name.clone(),
+            kind,
+            format!("{} ({:04o})", e.attr_string(), e.mode & 0o7777),
+        ];
+        if let Ok(pr) = wincom_core::props::stat(&path) {
+            parts.push(format!("{}:{}", pr.owner, pr.group));
+            if !e.is_dir {
+                parts.push(if e.size < 1024 {
+                    format!("{} bytes", e.size)
+                } else {
+                    format!(
+                        "{} ({} bytes)",
+                        wincom_core::entry::format_size(e.size),
+                        wincom_core::entry::format_size_full(e.size)
+                    )
+                });
+            }
+            if let Some(mt) = pr.mtime {
+                parts.push(
+                    chrono::DateTime::<chrono::Local>::from(mt)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string(),
+                );
+            }
+        }
+        let text = parts.join("   |   ");
+        self.info = Some((path, e.mtime, e.size, text.clone()));
+        text
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        if self.queue.active() && !self.quit_warned {
+            self.quit_warned = true;
+            self.msg(
+                "Operations running",
+                "Copy/move/delete operations are still running. Quit again to stop them and exit."
+                    .into(),
+            );
+            return;
+        }
+        self.quitting = true;
+        self.save_state();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.window_hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.window_hidden = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn tray_online(&self) -> bool {
+        self.tray.as_ref().is_some_and(|t| t.online.load(Relaxed))
+    }
+
+    fn poll_chmod(&mut self) {
+        let Some(slot) = self.pending_chmod.clone() else {
+            return;
+        };
+        let Some(errs) = slot.lock().unwrap().take() else {
+            return;
+        };
+        self.pending_chmod = None;
+        self.reload_all();
+        if !errs.is_empty() {
+            self.msg(
+                "Permissions",
+                errs.into_iter().take(15).collect::<Vec<_>>().join("\n"),
+            );
+        }
+    }
+
+    fn show_tool_windows(&mut self, ctx: &egui::Context) {
+        let size = self.theme.font.size;
+        if let Some(mut w) = self.props.take() {
+            match w.show(ctx) {
+                props::Outcome::None => self.props = Some(w),
+                props::Outcome::Close => {}
+                props::Outcome::Apply {
+                    paths,
+                    on,
+                    off,
+                    recursive,
+                } => {
+                    if on != 0 || off != 0 {
+                        let slot = Arc::new(std::sync::Mutex::new(None));
+                        let s2 = slot.clone();
+                        std::thread::spawn(move || {
+                            let r = wincom_core::props::chmod_all(&paths, on, off, recursive);
+                            *s2.lock().unwrap() = Some(r);
+                        });
+                        self.pending_chmod = Some(slot);
+                    }
+                }
+            }
+        }
+        if let Some(mut w) = self.checksum.take() {
+            match w.show(ctx, &self.pal) {
+                checksum::Result_::Keep => self.checksum = Some(w),
+                checksum::Result_::Close => {}
+                checksum::Result_::Message(m) => {
+                    self.reload_all();
+                    self.msg("Checksums", m);
+                }
+            }
+        }
+        if let Some(mut w) = self.search.take() {
+            match w.show(ctx, size) {
+                search::Outcome::None => self.search = Some(w),
+                search::Outcome::Close => {}
+                search::Outcome::GoTo(p) => self.reveal(&p),
+                search::Outcome::View(p) => {
+                    self.search = Some(w);
+                    if p.is_file() {
+                        self.open_viewer(p);
+                    }
+                }
+            }
+        }
+        if let Some(mut w) = self.rename.take() {
+            match w.show(ctx, size) {
+                multiren::Outcome::None => self.rename = Some(w),
+                multiren::Outcome::Close => {}
+                multiren::Outcome::Apply(pairs) => {
+                    let errs = wincom_core::rename::apply(&w.dir, &pairs);
+                    let h = self.hidden();
+                    let news: Vec<String> = pairs
+                        .iter()
+                        .filter(|(o, n)| o.as_os_str() != std::ffi::OsStr::new(n))
+                        .map(|(_, n)| n.clone())
+                        .collect();
+                    let t = self.tab();
+                    if t.path == w.dir {
+                        t.selected.clear();
+                        t.reload(h, news.first().cloned());
+                        if news.len() > 1 {
+                            for n in news {
+                                if t.entries.iter().any(|e| e.name == n) {
+                                    t.selected.insert(n);
+                                }
+                            }
+                        }
+                    }
+                    self.reload_all();
+                    if !errs.is_empty() {
+                        self.msg(
+                            "Rename",
+                            errs.into_iter().take(15).collect::<Vec<_>>().join("\n"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_changes(&mut self) {
+        if self.last_poll.elapsed() < Duration::from_millis(1000) {
+            return;
+        }
+        self.last_poll = Instant::now();
+        let drives = wincom_core::drives::list();
+        if drives != self.drives {
+            self.drives = drives;
+        }
+        let h = self.hidden();
+        if self.watcher.is_none() {
+            // no inotify: fall back to comparing directory mtimes
+            for p in &mut self.panels {
+                let t = p.tab();
+                let m = std::fs::metadata(&t.path).and_then(|m| m.modified()).ok();
+                if m != t.mtime && t.loading.is_none() {
+                    t.reload(h, None);
+                }
+            }
+        }
+    }
+
+    /// Finished background loads, and live updates from inotify (throttled to one reload per 200 ms).
+    fn poll_fs(&mut self, ctx: &egui::Context) {
+        let h = self.cfg.show_hidden;
+        for p in &mut self.panels {
+            for t in &mut p.tabs {
+                t.poll_load(h);
+            }
+        }
+        let Some(w) = self.watcher.as_mut() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = self
+            .panels
+            .iter()
+            .map(|p| p.tabs[p.active].path.clone())
+            .collect();
+        if w.watched() != paths.iter().cloned().collect() {
+            w.set_paths(&paths);
+            // a tab that was not watched meanwhile (tab switch) may be stale
+            for p in &mut self.panels {
+                let t = p.tab();
+                let m = std::fs::metadata(&t.path).and_then(|m| m.modified()).ok();
+                if m != t.mtime && t.loading.is_none() {
+                    t.reload(h, None);
+                }
+            }
+        }
+        if !w.has_dirty() {
+            return;
+        }
+        let wait = Duration::from_millis(200);
+        if self.last_watch_reload.elapsed() < wait {
+            ctx.request_repaint_after(wait - self.last_watch_reload.elapsed());
+            return;
+        }
+        self.last_watch_reload = Instant::now();
+        let dirty = w.take_dirty();
+        for p in &mut self.panels {
+            for t in &mut p.tabs {
+                if dirty.contains(&t.path) {
+                    t.refresh(h);
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.theme_dirty {
+            theme::apply(&ctx, &self.theme);
+            self.theme_dirty = false;
+        }
+        // All keyboard handling is ours. egui's own focus navigation (Tab/arrows) would otherwise focus hidden
+        // widgets (menu buttons, column headers) and make Enter "click" them.
+        let conflict_open = self.queue.jobs.iter().any(|j| j.waiting_for_user());
+        let editing = conflict_open
+            || self.path_edit.is_some()
+            || self.checksum.is_some()
+            || self.props.is_some()
+            || self.search.is_some()
+            || self.rename.is_some();
+        if self.modal.is_none() && !editing {
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
+        self.poll_queue();
+        self.poll_chmod();
+        if self.modal.is_none() && !editing {
+            self.handle_input(&ctx);
+        }
+        self.poll_fs(&ctx);
+        if self.start_hidden {
+            self.start_hidden = false;
+            self.hide_window(&ctx);
+        }
+        self.poll_ipc(&ctx);
+        if self.modal.is_none() {
+            self.poll_changes();
+        }
+        // system tray: commands from the icon, and the close button minimizes to the tray
+        while let Some(c) = self.tray.as_ref().and_then(|t| t.rx.try_recv().ok()) {
+            match c {
+                tray::Cmd::Quit => self.quit(&ctx),
+                tray::Cmd::Show => self.show_window(&ctx),
+                tray::Cmd::Toggle => {
+                    let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+                    if self.window_hidden || !focused {
+                        self.show_window(&ctx)
+                    } else {
+                        self.hide_window(&ctx)
+                    }
+                }
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray_online() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_window(&ctx);
+        }
+        let loading = self
+            .panels
+            .iter()
+            .any(|p| p.tabs.iter().any(|t| t.loading.is_some()));
+        let busy = self
+            .panels
+            .iter()
+            .any(|p| p.tabs.iter().any(|t| t.sizes_busy()));
+        let ops_busy = self.queue.active();
+        ctx.request_repaint_after(Duration::from_millis(if loading {
+            30
+        } else if busy || ops_busy {
+            100
+        } else {
+            1000
+        }));
+
+        let mut menu_pick = None;
+        egui::Panel::top("menu").show(ui, |ui| {
+            menu_pick = self.menu_bar(ui);
+        });
+        if let Some(a) = menu_pick {
+            if a == Action::Quit {
+                self.quit(&ctx);
+            } else {
+                self.action(a);
+            }
+        }
+
+        let mut btn_pick = None;
+        egui::Panel::bottom("buttons").show(ui, |ui| {
+            let n = self.cfg.buttons.len().max(1) as f32;
+            let w = (ui.available_width() - ui.spacing().item_spacing.x * (n - 1.0)) / n;
+            ui.horizontal(|ui| {
+                for b in &self.cfg.buttons {
+                    if ui
+                        .add_sized([w, 32.0], egui::Button::new(&b.label))
+                        .clicked()
+                    {
+                        btn_pick = keys::parse_action(&b.action);
+                    }
+                }
+            });
+        });
+        if let Some(a) = btn_pick {
+            if a == Action::Quit {
+                self.quit(&ctx);
+            } else {
+                self.action(a);
+            }
+        }
+
+        if self.cfg.status_bar {
+            let text = self.status_text();
+            egui::Panel::bottom("info").show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).color(self.pal.header_text))
+                        .truncate(),
+                );
+            });
+        }
+        self.ops_strip(ui);
+
+        let quick = self.quick.clone().map(|q| {
+            let miss = self.quick_miss();
+            (q, miss)
+        });
+        let mut events = [panel::PanelEvent::default(), panel::PanelEvent::default()];
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)))
+            .show(ui, |ui| {
+                let size = self.theme.font.size;
+                let row_h = if self.theme.row_height > 0.0 {
+                    self.theme.row_height
+                } else {
+                    (size * 1.8).round()
+                };
+                ui.spacing_mut().item_spacing.x = 8.0;
+                // two panels with a draggable splitter between them (double-click resets to 50/50)
+                let gap = 8.0;
+                let total = ui.available_rect_before_wrap();
+                let usable = (total.width() - gap).max(100.0);
+                let lw = (usable * self.split).round();
+                let left = egui::Rect::from_min_size(total.min, egui::vec2(lw, total.height()));
+                let right = egui::Rect::from_min_max(
+                    egui::pos2(total.min.x + lw + gap, total.min.y),
+                    total.max,
+                );
+                let handle = egui::Rect::from_min_max(
+                    egui::pos2(left.right(), total.top()),
+                    egui::pos2(right.left(), total.bottom()),
+                );
+                let hr = ui.interact(
+                    handle,
+                    ui.make_persistent_id("splitter"),
+                    egui::Sense::click_and_drag(),
+                );
+                if hr.hovered() || hr.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if hr.dragged() {
+                    self.split = ((lw + hr.drag_delta().x) / usable).clamp(0.15, 0.85);
+                }
+                if hr.double_clicked() {
+                    self.split = 0.5;
+                }
+                for (i, rect) in [left, right].into_iter().enumerate() {
+                    let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    events[i] = panel::draw(
+                        &mut cui,
+                        &mut self.panels[i],
+                        &self.pal,
+                        self.active == i,
+                        i,
+                        size,
+                        row_h,
+                        &self.drives,
+                        self.path_edit
+                            .as_mut()
+                            .filter(|p| p.0 == i)
+                            .map(|p| &mut p.1),
+                        if self.active == i {
+                            quick.as_ref().map(|(q, m)| (q.as_str(), *m))
+                        } else {
+                            None
+                        },
+                    );
+                }
+            });
+        for (i, e) in events.into_iter().enumerate() {
+            if e.activate {
+                self.active = i;
+                self.quick = None;
+            }
+            if let Some((row, pos)) = e.context {
+                let t = self.panels[i].tab();
+                self.ctx_menu = t
+                    .entries
+                    .get(row)
+                    .filter(|x| !x.is_parent)
+                    .map(|x| CtxMenu {
+                        pos,
+                        path: x.path_in(&t.path),
+                        is_dir: x.is_dir,
+                        apps: None,
+                        fresh: true,
+                    });
+            }
+            if let Some(t) = e.tab_click {
+                self.panels[i].active = t;
+                self.active = i;
+            }
+            if let Some(k) = e.sort {
+                self.sort_by(k);
+            }
+            if e.open {
+                self.open_current();
+            }
+            if let Some(d) = e.drive_click {
+                self.active = i;
+                self.go(d, None);
+            }
+            if e.goto_other {
+                self.active = i;
+                let p = self.panels[1 - i].tab().path.clone();
+                self.go(p, None);
+            }
+            if e.path_cancel {
+                self.path_edit = None;
+            }
+            if e.path_commit {
+                if let Some((_, (text, _))) = self.path_edit.take() {
+                    self.active = i;
+                    self.commit_path(&text);
+                }
+            }
+        }
+        self.show_context_menu(&ctx);
+        self.show_pending_conflict(&ctx);
+        self.show_ops_window(&ctx);
+        self.show_modal(&ctx);
+        self.show_tool_windows(&ctx);
+        let (pal, size) = (&self.pal, self.theme.font.size);
+        self.viewers.retain_mut(|v| !v.show(&ctx, pal, size));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_state();
+        if self.ipc_rx.is_some() {
+            let _ = std::fs::remove_file(ipc::socket_path());
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let (reqs, hidden) = match cli::parse(std::env::args().skip(1), &cwd) {
+        cli::Parsed::Version => {
+            println!("wincom {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        cli::Parsed::Help => {
+            println!("{}", cli::USAGE);
+            return Ok(());
+        }
+        cli::Parsed::Error(e) => {
+            eprintln!("wincom: {e}");
+            std::process::exit(2);
+        }
+        cli::Parsed::Run { reqs, hidden } => (reqs, hidden),
+    };
+    // a second launch hands its folders to the running window and exits
+    let single = Config::load().0.single_instance;
+    if single && hidden && reqs.is_empty() {
+        if ipc::running() {
+            return Ok(());
+        }
+    }
+    // autostart while already running: nothing to do
+    else if single && ipc::send(&reqs) {
+        return Ok(());
+    }
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1500.0, 900.0])
+            .with_min_inner_size([900.0, 500.0])
+            .with_title(concat!("wincom ", env!("CARGO_PKG_VERSION")))
+            .with_app_id("wincom")
+            .with_icon(egui::IconData {
+                rgba: tray::icon_rgba(64),
+                width: 64,
+                height: 64,
+            }),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "wincom",
+        opts,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, reqs, hidden)))),
+    )
+}

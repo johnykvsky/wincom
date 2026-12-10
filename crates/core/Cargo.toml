@@ -1,0 +1,17 @@
+[package]
+name = "wincom-core"
+version = "0.0.2"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+trash = "5"
+libc = "0.2"
+memchr = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+encoding_rs = "0.8"

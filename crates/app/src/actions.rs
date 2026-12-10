@@ -1,0 +1,509 @@
+//! What each command (key, menu item or button) does.
+use super::*;
+
+impl App {
+    pub(super) fn action(&mut self, a: Action) {
+        let h = self.hidden();
+        match a {
+            Action::Up => {
+                let c = self.tab().cursor as isize;
+                self.tab().set_cursor(c - 1)
+            }
+            Action::Down => {
+                let c = self.tab().cursor as isize;
+                self.tab().set_cursor(c + 1)
+            }
+            Action::PageUp => {
+                let (c, p) = {
+                    let t = self.tab();
+                    (t.cursor as isize, t.page_rows as isize)
+                };
+                self.tab().set_cursor(c - p)
+            }
+            Action::PageDown => {
+                let (c, p) = {
+                    let t = self.tab();
+                    (t.cursor as isize, t.page_rows as isize)
+                };
+                self.tab().set_cursor(c + p)
+            }
+            Action::Home => self.tab().set_cursor(0),
+            Action::End => self.tab().set_cursor(isize::MAX / 2),
+            Action::Open => self.open_current(),
+            Action::Parent => {
+                let t = self.tab();
+                if let Some(parent) = t.path.parent().map(Path::to_path_buf) {
+                    let name = t.path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    self.go(parent, name);
+                }
+            }
+            Action::Root => self.go("/".into(), None),
+            Action::HomeDir => {
+                if let Some(d) = dirs::home_dir() {
+                    self.go(d, None)
+                }
+            }
+            Action::ToggleSelect | Action::SelectDown => {
+                let t = self.tab();
+                let c = t.cursor;
+                t.toggle_select(c);
+                if !t.selected.is_empty()
+                    && t.current().is_some_and(|e| t.selected.contains(&e.name))
+                {
+                    t.start_size(c);
+                }
+                t.set_cursor(c as isize + 1)
+            }
+            Action::SelectUp => {
+                let t = self.tab();
+                let c = t.cursor;
+                t.toggle_select(c);
+                if t.current().is_some_and(|e| t.selected.contains(&e.name)) {
+                    t.start_size(c);
+                }
+                t.set_cursor(c as isize - 1)
+            }
+            Action::SelectAll => {
+                let t = self.tab();
+                t.selected = t
+                    .entries
+                    .iter()
+                    .filter(|e| !e.is_parent)
+                    .map(|e| e.name.clone())
+                    .collect()
+            }
+            Action::UnselectAll => self.tab().selected.clear(),
+            Action::InvertSelection => {
+                let t = self.tab();
+                let all: Vec<String> = t
+                    .entries
+                    .iter()
+                    .filter(|e| !e.is_parent)
+                    .map(|e| e.name.clone())
+                    .collect();
+                for n in all {
+                    if !t.selected.remove(&n) {
+                        t.selected.insert(n);
+                    }
+                }
+            }
+            Action::SwitchPanel => {
+                self.active = 1 - self.active;
+                self.quick = None;
+            }
+            Action::SwapPanels => self.panels.swap(0, 1),
+            Action::TargetEqualsSource => {
+                let p = self.cwd();
+                self.other_tab().navigate(p, None, h)
+            }
+            Action::Refresh => self.reload_all(),
+            Action::ToggleAutostart => {
+                let want = !wincom_core::autostart::enabled();
+                match std::env::current_exe()
+                    .and_then(|exe| wincom_core::autostart::set(want, &exe))
+                {
+                    Ok(()) => {}
+                    Err(e) => self.msg(
+                        "Start at login",
+                        format!(
+                            "Cannot change the autostart entry ({}): {e}",
+                            wincom_core::autostart::path().display()
+                        ),
+                    ),
+                }
+            }
+            Action::ToggleStatusBar => {
+                self.cfg.status_bar = !self.cfg.status_bar;
+                Config::set_bool("status_bar", self.cfg.status_bar);
+            }
+            Action::ToggleHidden => {
+                self.cfg.show_hidden = !self.cfg.show_hidden;
+                Config::set_bool("show_hidden", self.cfg.show_hidden);
+                self.reload_all()
+            }
+            Action::NewTab => {
+                let p = self.cwd();
+                let pn = &mut self.panels[self.active];
+                pn.tabs.push(Tab::new(p, h, pn.sort()));
+                pn.active = pn.tabs.len() - 1
+            }
+            Action::CloseTab => {
+                let pn = &mut self.panels[self.active];
+                if pn.tabs.len() > 1 {
+                    pn.tabs.remove(pn.active);
+                    pn.active = pn.active.min(pn.tabs.len() - 1)
+                }
+            }
+            Action::NextTab => {
+                let pn = &mut self.panels[self.active];
+                pn.active = (pn.active + 1) % pn.tabs.len()
+            }
+            Action::PrevTab => {
+                let pn = &mut self.panels[self.active];
+                pn.active = (pn.active + pn.tabs.len() - 1) % pn.tabs.len()
+            }
+            Action::SortName => self.sort_by(SortKey::Name),
+            Action::SortExt => self.sort_by(SortKey::Ext),
+            Action::SortSize => self.sort_by(SortKey::Size),
+            Action::SortDate => self.sort_by(SortKey::Date),
+            Action::ReverseSort => {
+                let t = self.tab();
+                t.sort.reverse = !t.sort.reverse;
+                t.reload(h, None)
+            }
+            Action::QuickSearch => self.quick = Some(String::new()),
+            Action::SelectMask | Action::UnselectMask => {
+                let sel = a == Action::SelectMask;
+                self.modal = Some(Modal::Input {
+                    title: if sel {
+                        "Select files"
+                    } else {
+                        "Unselect files"
+                    }
+                    .into(),
+                    label: "Mask (e.g. *.jpg;*.png, ? matches one character, | excludes):".into(),
+                    text: self.last_mask.clone(),
+                    kind: InputKind::SelectMask(sel),
+                    first: true,
+                });
+            }
+            Action::CalcSizes => {
+                let t = self.tab();
+                let want: Vec<usize> = (0..t.entries.len())
+                    .filter(|&i| {
+                        t.entries[i].is_dir
+                            && !t.entries[i].is_parent
+                            && (t.selected.is_empty() || t.selected.contains(&t.entries[i].name))
+                    })
+                    .collect();
+                for i in want {
+                    t.start_size(i);
+                }
+            }
+            Action::Properties => {
+                let paths = if self.tab().current().is_some_and(|e| e.is_parent)
+                    && self.tab().selected.is_empty()
+                {
+                    vec![self.cwd()]
+                } else {
+                    self.sources()
+                };
+                if !paths.is_empty() {
+                    self.props = props::PropsWin::open(paths);
+                }
+            }
+            Action::Search => {
+                let (c, h) = (self.cwd(), self.hidden());
+                self.search = Some(search::SearchWin::new(&c, h));
+            }
+            Action::MultiRename => {
+                let dir = self.cwd();
+                let items = self.tab().rename_items();
+                if !items.is_empty() {
+                    self.rename = Some(multiren::RenameWin::new(dir, items));
+                }
+            }
+            Action::EditPath => {
+                let t = self.cwd().display().to_string();
+                self.path_edit = Some((self.active, (t, true)));
+            }
+            Action::Hotlist => self.modal = Some(Modal::Hotlist),
+            Action::Terminal => self.open_terminal(),
+            Action::Settings => {
+                let path = wincom_core::config::config_dir().join("config.json");
+                let editor = self.cfg.editor.clone();
+                if let Err(e) = self.run_tool(&editor, &path) {
+                    self.msg(
+                        "Settings",
+                        format!(
+                            "Cannot open {} with the editor \"{editor}\": {e}",
+                            path.display()
+                        ),
+                    );
+                }
+            }
+            Action::ReloadSettings => self.reload_settings(),
+            Action::SettingsFolder => {
+                let dir = wincom_core::config::config_dir();
+                self.go(dir, Some("config.json".into()));
+            }
+            Action::ThemeLight => self.set_theme("light"),
+            Action::ThemeDark => self.set_theme("dark"),
+            Action::About => self.modal = Some(Modal::About),
+            Action::View | Action::Edit => {
+                let tool = if a == Action::View {
+                    self.cfg.viewer.clone()
+                } else {
+                    self.cfg.editor.clone()
+                };
+                let cwd = self.cwd();
+                if let Some(e) = self.tab().current().filter(|e| !e.is_dir).cloned() {
+                    if a == Action::View && self.cfg.internal_viewer {
+                        self.open_viewer(e.path_in(&cwd));
+                        return;
+                    }
+                    if let Err(err) = self.run_tool(&tool, &e.path_in(&cwd)) {
+                        self.msg("Error", err.to_string());
+                    }
+                }
+            }
+            Action::Copy | Action::Move => {
+                let src = self.sources();
+                if src.is_empty() {
+                    return;
+                }
+                let dest = self.other_tab().path.display().to_string() + "/";
+                let (verb, kind) = if a == Action::Copy {
+                    ("Copy", InputKind::Copy(src.clone()))
+                } else {
+                    ("Move", InputKind::Move(src.clone()))
+                };
+                let what = if src.len() == 1 {
+                    src[0].file_name().unwrap().to_string_lossy().into_owned()
+                } else {
+                    format!("{} files", src.len())
+                };
+                self.modal = Some(Modal::Input {
+                    title: verb.into(),
+                    label: format!("{verb} \"{what}\" to:"),
+                    text: dest,
+                    kind,
+                    first: true,
+                });
+            }
+            Action::Symlink | Action::Hardlink => {
+                if let Some(e) = self.tab().current().filter(|e| !e.is_parent).cloned() {
+                    let hard = a == Action::Hardlink;
+                    if hard && e.is_dir {
+                        return self.msg(
+                            "Hard link",
+                            "Hard links to folders are not possible.".into(),
+                        );
+                    }
+                    let target = e.path_in(&self.cwd());
+                    let dest = self.other_tab().path.join(&e.raw);
+                    let what = if hard { "hard link" } else { "symbolic link" };
+                    self.modal = Some(Modal::Input {
+                        title: format!("Create {what}"),
+                        label: format!("Create a {what} to \"{}\" at:", e.name),
+                        text: dest.display().to_string(),
+                        kind: InputKind::Link(target, hard),
+                        first: true,
+                    });
+                }
+            }
+            Action::Checksum => {
+                let cur = self.tab().current().cloned();
+                // on a checksum file: verify it (unless other files are selected)
+                let only_cursor = {
+                    let t = self.tab();
+                    t.selected.is_empty()
+                        || (t.selected.len() == 1
+                            && cur.as_ref().is_some_and(|e| t.selected.contains(&e.name)))
+                };
+                if let (true, Some(e)) = (only_cursor, cur.as_ref()) {
+                    if !e.is_dir && !e.is_parent && checksum::ChecksumWin::is_sum_file(&e.name) {
+                        let p = e.path_in(&self.cwd());
+                        self.checksum = Some(checksum::ChecksumWin::verify(p));
+                        return;
+                    }
+                }
+                let (dir, srcs) = (self.cwd(), self.sources());
+                match checksum::ChecksumWin::create(dir, srcs) {
+                    Some(w) => self.checksum = Some(w),
+                    None => self.msg("Checksums", "Select some files first.".into()),
+                }
+            }
+            Action::MkDir => {
+                self.modal = Some(Modal::Input {
+                    title: "Create directory".into(),
+                    label: "New directory name:".into(),
+                    text: String::new(),
+                    kind: InputKind::MkDir,
+                    first: true,
+                })
+            }
+            Action::Rename if self.tab().current().is_some_and(|e| e.is_parent) => {
+                self.action(Action::EditPath)
+            }
+            Action::Rename => {
+                if let Some(e) = self.tab().current().filter(|e| !e.is_parent).cloned() {
+                    let p = e.path_in(&self.cwd());
+                    let text = e.raw.to_string_lossy().into_owned();
+                    self.modal = Some(Modal::Input {
+                        title: "Rename".into(),
+                        label: format!("Rename \"{}\" to:", text),
+                        text: text.clone(),
+                        kind: InputKind::Rename(p, text),
+                        first: true,
+                    });
+                }
+            }
+            Action::Delete | Action::DeletePermanent => {
+                let src = self.sources();
+                if src.is_empty() {
+                    return;
+                }
+                let permanent = a == Action::DeletePermanent;
+                if self.cfg.confirm_delete {
+                    let msg = delete_question(&src, permanent);
+                    self.modal = Some(Modal::Confirm {
+                        title: "Delete".into(),
+                        msg,
+                        sources: src,
+                        permanent,
+                    });
+                } else {
+                    self.start_op(
+                        if permanent {
+                            OpKind::DeletePermanent
+                        } else {
+                            OpKind::Trash
+                        },
+                        src,
+                        None,
+                        true,
+                    );
+                }
+            }
+            Action::Operations => self.ops_window = !self.ops_window,
+            Action::Quit => {}
+        }
+    }
+
+    pub(super) fn open_current(&mut self) {
+        let Some(e) = self.tab().current().cloned() else {
+            return;
+        };
+        let path = e.path_in(&self.cwd());
+        if e.is_parent {
+            self.action(Action::Parent);
+        } else if e.is_dir {
+            self.go(path, None);
+        } else if let Err(err) = self.run_tool("xdg-open", &path) {
+            self.msg("Error", err.to_string());
+        }
+    }
+
+    pub(super) fn sort_by(&mut self, key: SortKey) {
+        let h = self.hidden();
+        let p = &mut self.panels[self.active];
+        let cur = p.sort();
+        let sort = if cur.key == key {
+            Sort {
+                key,
+                reverse: !cur.reverse,
+            }
+        } else {
+            Sort {
+                key,
+                reverse: key == SortKey::Date || key == SortKey::Size,
+            }
+        };
+        p.view.sort = sort.key;
+        p.view.reverse = sort.reverse;
+        for t in &mut p.tabs {
+            t.sort = sort;
+            t.start_reload(h, None);
+        }
+        let deadline = Instant::now() + panel::QUICK_LOAD;
+        for t in &mut p.tabs {
+            t.wait_load(deadline);
+        }
+    }
+
+    /// Reads config.json again and applies it: keys, theme, hidden files, viewer / editor / terminal commands.
+    pub(super) fn reload_settings(&mut self) {
+        let path = wincom_core::config::config_dir().join("config.json");
+        // keep the settings in use rather than falling back to defaults because of a typo
+        let cfg = match Config::reload_from(&path) {
+            Ok(c) => c,
+            Err(e) => return self.msg("Settings", format!("{e}\nNothing was changed.")),
+        };
+        let (keymap, mut warn) = Keymap::new(&cfg.keys);
+        let (t, tw) = Theme::load(&cfg.theme);
+        let theme_ok = tw.is_none();
+        warn.extend(tw);
+        let hidden_changed = cfg.show_hidden != self.cfg.show_hidden;
+        if theme_ok {
+            self.pal = theme::Pal::from(&t.colors);
+            self.theme = t;
+            self.theme_dirty = true;
+        }
+        self.cfg = cfg;
+        self.keymap = keymap;
+        if hidden_changed {
+            self.reload_all();
+        }
+        warn.push(
+            "Settings reloaded. \"tray\" and \"single_instance\" take effect after a restart."
+                .into(),
+        );
+        self.msg("Settings", warn.join("\n\n"));
+    }
+
+    pub(super) fn set_theme(&mut self, name: &str) {
+        let (t, w) = Theme::load(name);
+        if let Some(w) = w {
+            self.msg("Theme", w);
+            return;
+        }
+        self.cfg.theme = name.into();
+        self.pal = theme::Pal::from(&t.colors);
+        self.theme = t;
+        self.theme_dirty = true;
+    }
+
+    pub(super) fn apply_mask(&mut self, select: bool, mask: &str) {
+        let m = Mask::new(mask, false);
+        let t = self.tab();
+        let names: Vec<String> = t
+            .entries
+            .iter()
+            .filter(|e| !e.is_parent && !e.is_dir && m.matches(&e.name))
+            .map(|e| e.name.clone())
+            .collect();
+        for n in names {
+            if select {
+                t.selected.insert(n);
+            } else {
+                t.selected.remove(&n);
+            }
+        }
+    }
+
+    pub(super) fn open_viewer(&mut self, path: PathBuf) {
+        self.next_viewer += 1;
+        self.viewers
+            .push(viewer::ViewerWin::open(self.next_viewer, path));
+    }
+
+    /// Opens the folder of `p` in the active panel with the cursor on `p`.
+    pub(super) fn reveal(&mut self, p: &Path) {
+        let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else {
+            return;
+        };
+        self.go(
+            parent.to_path_buf(),
+            Some(name.to_string_lossy().into_owned()),
+        );
+    }
+}
+
+/// The confirmation text for deleting `src`: names the item when there is one, counts them otherwise.
+pub(super) fn delete_question(src: &[PathBuf], permanent: bool) -> String {
+    let what = match src {
+        [one] => format!(
+            "\"{}\"",
+            one.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| one.display().to_string())
+        ),
+        _ => format!("{} items", src.len()),
+    };
+    if permanent {
+        format!("Permanently delete {what}? This cannot be undone.")
+    } else {
+        format!("Move {what} to trash?")
+    }
+}

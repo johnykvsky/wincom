@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Clippy and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+      # FAT / exFAT (USB sticks): case-insensitive names, no hard links, 4 GiB file limit
+      - name: Tests on FAT and exFAT
+        run: |
+          sudo apt-get install -y dosfstools exfatprogs
+          truncate -s 64M "$RUNNER_TEMP/fat.img" "$RUNNER_TEMP/exfat.img"
+          mkfs.vfat -n WCFAT "$RUNNER_TEMP/fat.img"
+          mkfs.exfat -L WCEXFAT "$RUNNER_TEMP/exfat.img"
+          sudo mkdir -p /mnt/wc_fat /mnt/wc_exfat
+          sudo mount -o loop,uid=$(id -u),gid=$(id -g) "$RUNNER_TEMP/fat.img" /mnt/wc_fat
+          sudo mount -t exfat -o loop,uid=$(id -u),gid=$(id -g) "$RUNNER_TEMP/exfat.img" /mnt/wc_exfat
+          WINCOM_TEST_FAT=/mnt/wc_fat WINCOM_TEST_EXFAT=/mnt/wc_exfat \
+            cargo test -p wincom-core --test fat --locked -- --nocapture

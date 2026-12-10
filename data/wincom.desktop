@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=wincom
+GenericName=File Manager
+Comment=Fast two-panel file manager
+Exec=@BIN@ %F
+Icon=wincom
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+Keywords=files;commander;two-panel;total commander;
+StartupWMClass=wincom

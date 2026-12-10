@@ -1,0 +1,357 @@
+use std::cmp::Ordering;
+use std::ffi::OsString;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    /// Full file name (with extension) for display, sorting and selection. Unique within its folder.
+    /// For names that are not valid UTF-8 this is only an approximation: use [`Entry::raw`] / [`Entry::path_in`]
+    /// to reach the file.
+    pub name: String,
+    /// The name exactly as on disk.
+    pub raw: OsString,
+    /// Lower-cased name, cached for sorting and searching.
+    pub name_lower: String,
+    /// Byte index in `name` where the extension starts (without the dot); `name.len()` if none.
+    pub ext_start: usize,
+    pub is_dir: bool,
+    pub is_link: bool,
+    pub is_parent: bool,
+    pub size: u64,
+    pub mtime: Option<SystemTime>,
+    pub mode: u32,
+}
+
+impl Entry {
+    /// Full path of this entry inside `dir` (uses the exact on-disk name).
+    pub fn path_in(&self, dir: &Path) -> PathBuf {
+        dir.join(&self.raw)
+    }
+    /// The name is not valid UTF-8, so `name` differs from what is on disk.
+    pub fn lossy(&self) -> bool {
+        self.raw.to_str().is_none()
+    }
+    pub fn stem(&self) -> &str {
+        if self.ext_start >= self.name.len() {
+            &self.name
+        } else {
+            &self.name[..self.ext_start - 1]
+        }
+    }
+    pub fn ext(&self) -> &str {
+        if self.ext_start >= self.name.len() {
+            ""
+        } else {
+            &self.name[self.ext_start..]
+        }
+    }
+    pub fn parent_entry() -> Entry {
+        Entry {
+            name: "..".into(),
+            raw: "..".into(),
+            name_lower: "..".into(),
+            ext_start: 2,
+            is_dir: true,
+            is_link: false,
+            is_parent: true,
+            size: 0,
+            mtime: None,
+            mode: 0,
+        }
+    }
+    /// `drwxr-xr-x` style attribute string.
+    pub fn attr_string(&self) -> String {
+        if self.is_parent {
+            return String::new();
+        }
+        let m = self.mode;
+        let mut s = String::with_capacity(10);
+        s.push(if self.is_link {
+            'l'
+        } else if self.is_dir {
+            'd'
+        } else {
+            '-'
+        });
+        for (i, c) in "rwxrwxrwx".chars().enumerate() {
+            s.push(if m & (1 << (8 - i)) != 0 { c } else { '-' });
+        }
+        s
+    }
+}
+
+fn make_entry(
+    name: String,
+    raw: OsString,
+    md: &std::fs::Metadata,
+    is_link: bool,
+    is_dir: bool,
+) -> Entry {
+    let ext_start = match name.rfind('.') {
+        Some(i) if i > 0 && !is_dir => i + 1,
+        _ => name.len(),
+    };
+    Entry {
+        name_lower: name.to_lowercase(),
+        name,
+        raw,
+        ext_start,
+        is_dir,
+        is_link,
+        is_parent: false,
+        size: md.len(),
+        mtime: md.modified().ok(),
+        mode: md.permissions().mode(),
+    }
+}
+
+/// Reads a directory (no `..` entry, unsorted).
+pub fn read_dir(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    let mut lossy = Vec::new();
+    for de in std::fs::read_dir(path)? {
+        let Ok(de) = de else { continue };
+        let raw = de.file_name();
+        let name = raw.to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let Ok(md) = de.metadata() else { continue };
+        let is_link = md.file_type().is_symlink();
+        let (md, is_dir) = if is_link {
+            match std::fs::metadata(de.path()) {
+                Ok(t) => {
+                    let d = t.is_dir();
+                    (t, d)
+                }
+                Err(_) => (md, false),
+            }
+        } else {
+            let d = md.is_dir();
+            (md, d)
+        };
+        if raw.to_str().is_none() {
+            lossy.push(out.len());
+        }
+        out.push(make_entry(name, raw, &md, is_link, is_dir));
+    }
+    // Two different byte names can look the same once made displayable ("f\xff" and "f\u{FFFD}").
+    // Give each such name a visible suffix so that selection and the cursor never mix them up.
+    if !lossy.is_empty() {
+        let mut taken: std::collections::HashSet<String> = out
+            .iter()
+            .filter(|e| !e.lossy())
+            .map(|e| e.name.clone())
+            .collect();
+        for i in lossy {
+            let base = out[i].name.clone();
+            let mut name = base.clone();
+            let mut k = 1;
+            while !taken.insert(name.clone()) {
+                k += 1;
+                name = format!("{base} ~{k}");
+            }
+            if name != base {
+                let e = &mut out[i];
+                e.name_lower = name.to_lowercase();
+                e.ext_start = name.len();
+                e.name = name;
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SortKey {
+    Name,
+    Ext,
+    Size,
+    Date,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Sort {
+    pub key: SortKey,
+    pub reverse: bool,
+}
+impl Default for Sort {
+    fn default() -> Self {
+        Sort {
+            key: SortKey::Name,
+            reverse: false,
+        }
+    }
+}
+
+/// Case-insensitive "natural" comparison: digit runs compare numerically.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let si = i;
+            while i < a.len() && a[i].is_ascii_digit() {
+                i += 1;
+            }
+            let sj = j;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let (na, nb) = (trim0(&a[si..i]), trim0(&b[sj..j]));
+            let o = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
+            if o != Ordering::Equal {
+                return o;
+            }
+        } else {
+            if a[i] != b[j] {
+                return a[i].cmp(&b[j]);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j))
+}
+fn trim0(s: &[u8]) -> &[u8] {
+    let n = s.iter().take_while(|&&c| c == b'0').count();
+    &s[n..]
+}
+
+fn lower(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().flat_map(char::to_lowercase)
+}
+
+/// Sorts entries: directories always first, then by the chosen key.
+pub fn sort_entries(v: &mut [Entry], s: Sort) {
+    v.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            let o = match s.key {
+                SortKey::Name => natural_cmp(&a.name_lower, &b.name_lower),
+                SortKey::Ext => lower(a.ext())
+                    .cmp(lower(b.ext()))
+                    .then_with(|| natural_cmp(&a.name_lower, &b.name_lower)),
+                SortKey::Size => {
+                    if a.is_dir {
+                        natural_cmp(&a.name_lower, &b.name_lower)
+                    } else {
+                        a.size.cmp(&b.size)
+                    }
+                }
+                SortKey::Date => a.mtime.cmp(&b.mtime),
+            };
+            if s.reverse {
+                o.reverse()
+            } else {
+                o
+            }
+        })
+    });
+}
+
+/// Returns (free, total) bytes of the filesystem containing `path`.
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let bs = st.f_frsize as u64;
+    Some((st.f_bavail as u64 * bs, st.f_blocks as u64 * bs))
+}
+
+/// Human readable size: `123`, `1.5 K`, `12.3 M` ...
+pub fn format_size(n: u64) -> String {
+    if n < 1024 {
+        return n.to_string();
+    }
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < 5 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{:.1} {}", v, ['B', 'K', 'M', 'G', 'T', 'P'][i])
+}
+
+/// Exact byte count with thousands separators: 1234567 -> "1 234 567".
+pub fn format_size_full(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Regression: "f\xff" and "f\u{FFFD}" used to be one entry name, so deleting one removed the other.
+    #[test]
+    fn non_utf8_names_stay_distinct() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = std::env::temp_dir().join(format!("wincom_e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let raw = std::ffi::OsStr::from_bytes(b"f\xff");
+        std::fs::write(d.join(raw), "RAW").unwrap();
+        std::fs::write(d.join("f\u{FFFD}"), "OTHER").unwrap();
+        let v = read_dir(&d, true).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_ne!(v[0].name, v[1].name, "display names are unique");
+        for e in &v {
+            let want = if e.lossy() { "RAW" } else { "OTHER" };
+            assert_eq!(std::fs::read_to_string(e.path_in(&d)).unwrap(), want);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn full_size() {
+        assert_eq!(format_size_full(0), "0");
+        assert_eq!(format_size_full(1234567), "1 234 567");
+        assert_eq!(format_size_full(999), "999");
+    }
+    #[test]
+    fn natural() {
+        assert_eq!(natural_cmp("file2", "file10"), Ordering::Less);
+        assert_eq!(
+            natural_cmp("a01", "a1"),
+            Ordering::Equal.then(Ordering::Equal)
+        );
+        assert_eq!(natural_cmp("abc", "abd"), Ordering::Less);
+    }
+    #[test]
+    fn sizes() {
+        assert_eq!(format_size(512), "512");
+        assert_eq!(format_size(1536), "1.5 K");
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn big_dir() {
+        let p = std::path::Path::new(&std::env::var("WC_BIG").unwrap()).to_path_buf();
+        let t = std::time::Instant::now();
+        let mut v = read_dir(&p, true).unwrap();
+        let t_read = t.elapsed();
+        let t = std::time::Instant::now();
+        sort_entries(&mut v, Sort::default());
+        println!(
+            "entries={} read+stat={:?} sort={:?}",
+            v.len(),
+            t_read,
+            t.elapsed()
+        );
+    }
+}

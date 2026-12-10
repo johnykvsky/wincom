@@ -1,0 +1,35 @@
+{
+  "name": "light",
+  "dark": false,
+  "font": {
+    "ui": "DejaVu Sans",
+    "mono": "DejaVu Sans Mono",
+    "size": 14.0
+  },
+  "row_height": 0.0,
+  "colors": {
+    "window_bg": "#efefef",
+    "list_bg": "#ffffff",
+    "text": "#1b1b1b",
+    "cursor_bg": "#5a8db5",
+    "cursor_text": "#ffffff",
+    "inactive_cursor_bg": "#d6d6d6",
+    "inactive_cursor_text": "#1b1b1b",
+    "mark": "#ff0000",
+    "inactive_mark": "#800000",
+    "grid_line": "#c0c0c0",
+    "header_bg": "#e4e4e4",
+    "header_text": "#333333",
+    "path_active_bg": "#4f7fa3",
+    "path_active_text": "#ffffff",
+    "path_inactive_bg": "#d6d6d6",
+    "path_inactive_text": "#555555",
+    "button_bg": "#e0e0e0",
+    "button_hover_bg": "#d0d0d0",
+    "button_text": "#1b1b1b",
+    "error": "#c0392b",
+    "row_alt_bg": "#f5f7f9",
+    "border": "#b8bec4",
+    "folder_icon": "#d9a21b"
+  }
+}

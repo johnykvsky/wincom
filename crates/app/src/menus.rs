@@ -1,0 +1,262 @@
+//! The menu bar and the right-click menu.
+use super::*;
+
+/// Right-click menu for the file under the cursor.
+pub(super) struct CtxMenu {
+    pub(super) pos: egui::Pos2,
+    pub(super) path: PathBuf,
+    pub(super) is_dir: bool,
+    /// "Open with" list, loaded when the user expands it
+    pub(super) apps: Option<Vec<wincom_core::openwith::App>>,
+    pub(super) fresh: bool,
+}
+
+impl App {
+    pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let mut pick = None;
+        let show_hidden = self.cfg.show_hidden;
+        let km = &self.keymap.by_action;
+        let item = |ui: &mut egui::Ui, pick: &mut Option<Action>, label: &str, a: Action| {
+            let mut b = egui::Button::new(label);
+            if let Some(k) = km.get(&a) {
+                b = b.shortcut_text(k.as_str());
+            }
+            if ui.add(b).clicked() {
+                *pick = Some(a);
+                ui.close();
+            }
+        };
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                item(ui, &mut pick, "View", Action::View);
+                item(ui, &mut pick, "Edit", Action::Edit);
+                item(ui, &mut pick, "Copy...", Action::Copy);
+                item(ui, &mut pick, "Move...", Action::Move);
+                item(ui, &mut pick, "Rename...", Action::Rename);
+                item(ui, &mut pick, "Multi-rename...", Action::MultiRename);
+                item(ui, &mut pick, "New directory...", Action::MkDir);
+                item(ui, &mut pick, "Delete (trash)", Action::Delete);
+                item(ui, &mut pick, "Delete permanently", Action::DeletePermanent);
+                ui.separator();
+                item(ui, &mut pick, "Properties...", Action::Properties);
+                ui.separator();
+                item(ui, &mut pick, "Exit", Action::Quit);
+            });
+            ui.menu_button("Mark", |ui| {
+                item(ui, &mut pick, "Select by mask...   +", Action::SelectMask);
+                item(
+                    ui,
+                    &mut pick,
+                    "Unselect by mask...   -",
+                    Action::UnselectMask,
+                );
+                ui.separator();
+                item(ui, &mut pick, "Select all", Action::SelectAll);
+                item(ui, &mut pick, "Unselect all", Action::UnselectAll);
+                item(
+                    ui,
+                    &mut pick,
+                    "Invert selection   *",
+                    Action::InvertSelection,
+                );
+            });
+            ui.menu_button("Commands", |ui| {
+                item(ui, &mut pick, "Find files...", Action::Search);
+                item(ui, &mut pick, "Calculate folder sizes", Action::CalcSizes);
+                item(ui, &mut pick, "Operations queue...", Action::Operations);
+                item(ui, &mut pick, "Checksums...", Action::Checksum);
+                item(ui, &mut pick, "Create symbolic link...", Action::Symlink);
+                item(ui, &mut pick, "Create hard link...", Action::Hardlink);
+                ui.separator();
+                item(ui, &mut pick, "Quick search", Action::QuickSearch);
+                item(ui, &mut pick, "Swap panels", Action::SwapPanels);
+                item(ui, &mut pick, "Target = source", Action::TargetEqualsSource);
+            });
+            ui.menu_button("Show", |ui| {
+                let mut hidden = show_hidden;
+                if ui.checkbox(&mut hidden, "Hidden files").clicked() {
+                    pick = Some(Action::ToggleHidden);
+                    ui.close();
+                }
+                let mut sb = self.cfg.status_bar;
+                if ui.checkbox(&mut sb, "Status bar").clicked() {
+                    pick = Some(Action::ToggleStatusBar);
+                    ui.close();
+                }
+                let mut login = wincom_core::autostart::enabled();
+                if ui
+                    .checkbox(&mut login, "Start at login (in tray)")
+                    .clicked()
+                {
+                    pick = Some(Action::ToggleAutostart);
+                    ui.close();
+                }
+                item(ui, &mut pick, "Refresh", Action::Refresh);
+                ui.separator();
+                item(ui, &mut pick, "Sort by name", Action::SortName);
+                item(ui, &mut pick, "Sort by extension", Action::SortExt);
+                item(ui, &mut pick, "Sort by size", Action::SortSize);
+                item(ui, &mut pick, "Sort by date", Action::SortDate);
+                item(ui, &mut pick, "Reverse order", Action::ReverseSort);
+                ui.separator();
+                item(ui, &mut pick, "Dark theme", Action::ThemeDark);
+                item(ui, &mut pick, "Light theme", Action::ThemeLight);
+            });
+            ui.menu_button("Go", |ui| {
+                item(ui, &mut pick, "Parent directory", Action::Parent);
+                item(ui, &mut pick, "Home", Action::HomeDir);
+                item(ui, &mut pick, "Root", Action::Root);
+                item(ui, &mut pick, "Hotlist...", Action::Hotlist);
+                ui.separator();
+                item(ui, &mut pick, "New tab", Action::NewTab);
+                item(ui, &mut pick, "Close tab", Action::CloseTab);
+            });
+            ui.menu_button("Tools", |ui| {
+                item(ui, &mut pick, "Open terminal here", Action::Terminal);
+            });
+            ui.menu_button("Settings", |ui| {
+                item(
+                    ui,
+                    &mut pick,
+                    "Edit settings (config.json)...",
+                    Action::Settings,
+                );
+                item(ui, &mut pick, "Reload settings", Action::ReloadSettings);
+                item(
+                    ui,
+                    &mut pick,
+                    "Open settings folder",
+                    Action::SettingsFolder,
+                );
+            });
+            ui.menu_button("Help", |ui| {
+                item(ui, &mut pick, "About", Action::About);
+            });
+        });
+        pick
+    }
+
+    pub(super) fn show_context_menu(&mut self, ctx: &egui::Context) {
+        let Some(mut m) = self.ctx_menu.take() else {
+            return;
+        };
+        let mut pick: Option<Action> = None;
+        let mut launch: Option<wincom_core::openwith::App> = None;
+        let mut close = false;
+        let mut copy_path = false;
+        let km = self.keymap.by_action.clone();
+        let mut expand_apps = false;
+        let area = egui::Area::new(egui::Id::NULL.with("ctx_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(m.pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(190.0);
+                    ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+                    let mut item = |ui: &mut egui::Ui, label: &str, a: Action| {
+                        let mut b = egui::Button::new(label).frame(false);
+                        if let Some(k) = km.get(&a) {
+                            b = b.shortcut_text(k.as_str());
+                        }
+                        if ui.add_sized([ui.available_width(), 0.0], b).clicked() {
+                            pick = Some(a);
+                        }
+                    };
+                    item(ui, "Open", Action::Open);
+                    if !m.is_dir {
+                        let label = if m.apps.is_some() {
+                            "Open with  ▾"
+                        } else {
+                            "Open with  ▸"
+                        };
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 0.0],
+                                egui::Button::new(label).frame(false).shortcut_text(" "),
+                            )
+                            .clicked()
+                        {
+                            if m.apps.is_some() {
+                                m.apps = None;
+                            } else {
+                                expand_apps = true;
+                            }
+                        }
+                        if let Some(apps) = &m.apps {
+                            ui.indent("apps", |ui| {
+                                if apps.is_empty() {
+                                    ui.weak("(no applications found)");
+                                }
+                                for a in apps {
+                                    if ui.add(egui::Button::new(&a.name).frame(false)).clicked() {
+                                        launch = Some(a.clone());
+                                    }
+                                }
+                            });
+                        }
+                        item(ui, "View", Action::View);
+                        item(ui, "Edit", Action::Edit);
+                    }
+                    ui.separator();
+                    item(ui, "Copy...", Action::Copy);
+                    item(ui, "Move...", Action::Move);
+                    item(ui, "Rename", Action::Rename);
+                    item(ui, "Delete", Action::Delete);
+                    ui.separator();
+                    item(ui, "New folder", Action::MkDir);
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 0.0],
+                            egui::Button::new("Copy path")
+                                .frame(false)
+                                .shortcut_text(" "),
+                        )
+                        .clicked()
+                    {
+                        copy_path = true;
+                    }
+                    item(ui, "Checksums...", Action::Checksum);
+                    item(ui, "Properties", Action::Properties);
+                });
+            });
+        if expand_apps {
+            let all = self
+                .desktop_apps
+                .get_or_insert_with(wincom_core::openwith::all_apps);
+            let mime = wincom_core::openwith::mime_of(&m.path);
+            let def = mime
+                .as_deref()
+                .and_then(wincom_core::openwith::default_app_id);
+            m.apps = Some(
+                mime.map(|mm| wincom_core::openwith::apps_for(all, &mm, def.as_deref()))
+                    .unwrap_or_default(),
+            );
+        }
+        // click outside the menu closes it (the first frame is skipped: it still holds the opening click)
+        let outside = ctx.input(|i| i.pointer.any_pressed())
+            && !m.fresh
+            && ctx
+                .pointer_interact_pos()
+                .is_some_and(|p| !area.response.rect.contains(p));
+        if outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        m.fresh = false;
+        if copy_path {
+            ctx.copy_text(m.path.display().to_string());
+            close = true;
+        }
+        if let Some(a) = pick {
+            close = true;
+            self.action(a);
+        }
+        if let Some(a) = launch {
+            close = true;
+            let p = m.path.clone();
+            self.launch_app(&a, &p);
+        }
+        if !close {
+            self.ctx_menu = Some(m);
+        }
+    }
+}
