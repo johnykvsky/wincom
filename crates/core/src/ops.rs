@@ -655,6 +655,7 @@ fn check_space(
         return Ok(());
     };
     let dev = fs::metadata(&anchor).map(|m| m.dev()).ok();
+    let max_file = fsx::max_file_size(&anchor);
     let needed: u64 = sources
         .iter()
         .zip(sizes)
@@ -663,6 +664,12 @@ fn check_space(
                 || fs::symlink_metadata(s)
                     .map(|m| Some(m.dev()) != dev)
                     .unwrap_or(true)
+        })
+        // a file the destination cannot hold at all (FAT: over 4 GiB) is refused on its own with a clearer
+        // message, and is never written, so it needs no space
+        .filter(|(s, z)| {
+            !(max_file.is_some_and(|max| **z > max)
+                && fs::symlink_metadata(s).is_ok_and(|m| m.is_file()))
         })
         .map(|(_, z)| *z)
         .sum();

@@ -167,6 +167,7 @@ fn copy_conflict_with_case_variant() {
 }
 
 /// FAT stores at most 4 GiB - 1 per file: a bigger file is refused before anything is written.
+/// The CI image is far smaller than the file, so this also checks that "too big" wins over "not enough space".
 #[test]
 fn fat_refuses_files_over_4gib() {
     for (fs_name, d) in roots("big") {
