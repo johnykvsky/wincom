@@ -3395,7 +3395,7 @@ dependencies = [
 
 [[package]]
 name = "wincom"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chrono",
  "dirs",
@@ -3406,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "wincom-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chrono",
  "dirs",

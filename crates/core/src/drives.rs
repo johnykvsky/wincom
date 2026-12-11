@@ -1,4 +1,7 @@
 //! Lists mounted block-device filesystems (system drive, partitions, USB sticks) from /proc/self/mountinfo.
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,36 +18,80 @@ const HIDDEN_PREFIXES: &[&str] = &[
     "/boot", "/snap", "/var", "/etc", "/usr", "/sys", "/proc", "/dev", "/tmp", "/root",
 ];
 
-fn unescape(s: &str) -> String {
-    // mountinfo escapes space, tab, newline and backslash as \040 \011 \012 \134
-    let (mut out, b) = (String::new(), s.as_bytes());
+/// One line of `/proc/self/mountinfo`.
+pub struct Mount {
+    pub mount: PathBuf,
+    pub fstype: String,
+    pub device: String,
+}
+
+/// Undoes mountinfo's escaping (space, tab, newline and backslash are written as `\ooo`). Works on bytes:
+/// a mount point is not necessarily UTF-8, and a non-ASCII one (`Zdjęcia`) must come back unchanged.
+fn unescape(f: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(f.len());
     let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(u8::is_ascii_digit) {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 4], 8) {
-                out.push(v as char);
-                i += 4;
-                continue;
-            }
+    while i < f.len() {
+        if f[i] == b'\\'
+            && i + 3 < f.len()
+            && f[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            out.push((f[i + 1] - b'0') * 64 + (f[i + 2] - b'0') * 8 + (f[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(f[i]);
+            i += 1;
         }
-        out.push(b[i] as char);
-        i += 1;
     }
     out
 }
 
-pub fn parse(mountinfo: &str) -> Vec<Drive> {
-    let mut out: Vec<Drive> = Vec::new();
-    for line in mountinfo.lines() {
-        let Some((pre, post)) = line.split_once(" - ") else {
+/// Parses mountinfo text (raw bytes: it is not always valid UTF-8).
+pub fn parse_mounts(mountinfo: &[u8]) -> Vec<Mount> {
+    let mut out = Vec::new();
+    for line in mountinfo.split(|&b| b == b'\n') {
+        let Some(sep) = line.windows(3).position(|w| w == b" - ") else {
             continue;
         };
-        let mount = match pre.split(' ').nth(4) {
-            Some(m) => unescape(m),
-            None => continue,
+        let (pre, post) = (&line[..sep], &line[sep + 3..]);
+        let Some(mount) = pre.split(|&b| b == b' ').nth(4) else {
+            continue;
         };
-        let mut it = post.split(' ');
-        let (fstype, device) = (it.next().unwrap_or(""), unescape(it.next().unwrap_or("")));
+        let mut it = post.split(|&b| b == b' ');
+        let fstype = String::from_utf8_lossy(it.next().unwrap_or(b"")).into_owned();
+        let device = String::from_utf8_lossy(&unescape(it.next().unwrap_or(b""))).into_owned();
+        out.push(Mount {
+            mount: PathBuf::from(OsString::from_vec(unescape(mount))),
+            fstype,
+            device,
+        });
+    }
+    out
+}
+
+fn read_mountinfo() -> Vec<Mount> {
+    std::fs::read("/proc/self/mountinfo")
+        .map(|b| parse_mounts(&b))
+        .unwrap_or_default()
+}
+
+/// Every mount point (e.g. so that a permanent delete never empties a mounted drive).
+pub fn mount_points() -> HashSet<PathBuf> {
+    read_mountinfo().into_iter().map(|m| m.mount).collect()
+}
+
+/// The drives worth a button, from mountinfo text.
+pub fn parse(mountinfo: impl AsRef<[u8]>) -> Vec<Drive> {
+    drives_from(parse_mounts(mountinfo.as_ref()))
+}
+
+fn drives_from(mounts: Vec<Mount>) -> Vec<Drive> {
+    let mut out: Vec<Drive> = Vec::new();
+    for Mount {
+        mount,
+        fstype,
+        device,
+    } in mounts
+    {
         if !device.starts_with("/dev/")
             || device.starts_with("/dev/loop")
             || device.starts_with("/dev/ram")
@@ -52,36 +99,35 @@ pub fn parse(mountinfo: &str) -> Vec<Drive> {
             continue;
         }
         if matches!(
-            fstype,
+            fstype.as_str(),
             "squashfs" | "tmpfs" | "devtmpfs" | "overlay" | "swap"
         ) {
             continue;
         }
-        let under_run_media = mount.starts_with("/run/media/");
-        if mount != "/"
-            && !under_run_media
-            && HIDDEN_PREFIXES
-                .iter()
-                .any(|p| mount == *p || mount.starts_with(&format!("{p}/")))
-        {
+        let root = mount == Path::new("/");
+        let under_run_media = mount.starts_with("/run/media");
+        if !root && !under_run_media && HIDDEN_PREFIXES.iter().any(|p| mount.starts_with(p)) {
             continue;
         }
-        if mount.starts_with("/run/") && !under_run_media {
+        if mount.starts_with("/run") && !under_run_media {
             continue;
         }
-        if out.iter().any(|d| d.mount == Path::new(&mount)) {
+        if out.iter().any(|d| d.mount == mount) {
             continue;
         }
-        let label = if mount == "/" {
+        let label = if root {
             "/".to_string()
         } else {
-            mount.rsplit('/').next().unwrap_or(&mount).to_string()
+            mount
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| mount.display().to_string())
         };
         out.push(Drive {
-            mount: mount.into(),
+            mount,
             label,
             device,
-            fstype: fstype.to_string(),
+            fstype,
         });
     }
     out.sort_by(|a, b| a.mount.cmp(&b.mount));
@@ -89,9 +135,7 @@ pub fn parse(mountinfo: &str) -> Vec<Drive> {
 }
 
 pub fn list() -> Vec<Drive> {
-    std::fs::read_to_string("/proc/self/mountinfo")
-        .map(|s| parse(&s))
-        .unwrap_or_default()
+    drives_from(read_mountinfo())
 }
 
 /// Index of the drive whose mount point is the longest prefix of `path`.
@@ -127,5 +171,33 @@ mod tests {
             containing(&d, Path::new("/run/media/user/MY STICK/a")),
             Some(2)
         );
+    }
+
+    #[test]
+    fn non_ascii_and_non_utf8_mount_points() {
+        let mut text =
+            b"60 26 8:17 / /run/media/user/Zdj\xc4\x99cia rw - vfat /dev/sdb1 rw\n".to_vec();
+        text.extend_from_slice(b"61 26 8:18 / /run/media/user/bad\xff rw - vfat /dev/sdc1 rw\n");
+        let d = parse(&text);
+        assert_eq!(d[0].label, "Zdj\u{119}cia");
+        assert_eq!(d[0].mount, Path::new("/run/media/user/Zdj\u{119}cia"));
+        assert_eq!(d.len(), 2, "a non-UTF-8 line does not hide the others");
+        let m: HashSet<_> = parse_mounts(&text).into_iter().map(|m| m.mount).collect();
+        assert!(m.contains(Path::new("/run/media/user/Zdj\u{119}cia")));
+        assert!(m.contains(&PathBuf::from(OsString::from_vec(
+            b"/run/media/user/bad\xff".to_vec()
+        ))));
+    }
+
+    #[test]
+    fn mount_table_is_parsed_with_escapes() {
+        let m: HashSet<_> = parse_mounts(
+            b"22 1 0:21 / / rw - ext4 /dev/sda1 rw\n36 22 8:17 / /mnt/my\\040disk rw - vfat /dev/sdb1 rw\n",
+        )
+        .into_iter()
+        .map(|m| m.mount)
+        .collect();
+        assert!(m.contains(Path::new("/")));
+        assert!(m.contains(Path::new("/mnt/my disk")));
     }
 }

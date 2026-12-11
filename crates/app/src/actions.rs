@@ -449,6 +449,7 @@ impl App {
             return;
         }
         self.cfg.theme = name.into();
+        Config::set_string("theme", name);
         self.pal = theme::Pal::from(&t.colors);
         self.theme = t;
         self.theme_dirty = true;

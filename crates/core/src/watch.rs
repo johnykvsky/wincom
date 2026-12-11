@@ -59,11 +59,25 @@ impl Watcher {
                 let mut any = false;
                 while i + 16 <= n {
                     let wd = i32::from_ne_bytes(buf[i..i + 4].try_into().unwrap());
+                    let mask = u32::from_ne_bytes(buf[i + 4..i + 8].try_into().unwrap());
                     let len = u32::from_ne_bytes(buf[i + 12..i + 16].try_into().unwrap()) as usize;
-                    if let Some(path) = s2.wds.lock().unwrap().get(&wd) {
+                    let mut wds = s2.wds.lock().unwrap();
+                    if mask & libc::IN_Q_OVERFLOW != 0 {
+                        // events were lost: any watched folder may have changed
+                        s2.dirty.lock().unwrap().extend(wds.values().cloned());
+                        any = true;
+                    } else if mask & libc::IN_IGNORED != 0 {
+                        // the kernel dropped the watch (folder deleted or unmounted): forget it, so that
+                        // `set_paths` watches the path again once it exists anew
+                        if let Some(path) = wds.remove(&wd) {
+                            s2.dirty.lock().unwrap().insert(path);
+                            any = true;
+                        }
+                    } else if let Some(path) = wds.get(&wd) {
                         s2.dirty.lock().unwrap().insert(path.clone());
                         any = true;
                     }
+                    drop(wds);
                     i += 16 + len;
                 }
                 if any {
@@ -148,6 +162,35 @@ mod tests {
         assert!(w.take_dirty().contains(&d));
         w.set_paths(&[]);
         assert!(w.watched().is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A watched folder that is deleted and created again is watched again.
+    #[test]
+    fn rewatches_a_recreated_folder() {
+        let d = std::env::temp_dir().join(format!("wc_rewatch_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut w = Watcher::new(|| {}).unwrap();
+        w.set_paths(std::slice::from_ref(&d));
+        std::fs::remove_dir(&d).unwrap();
+        for _ in 0..50 {
+            if w.watched().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(w.watched().is_empty(), "the dropped watch is forgotten");
+        std::fs::create_dir_all(&d).unwrap();
+        w.set_paths(std::slice::from_ref(&d));
+        w.take_dirty();
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        for _ in 0..50 {
+            if w.has_dirty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(w.take_dirty().contains(&d));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

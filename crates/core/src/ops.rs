@@ -486,7 +486,8 @@ fn run(kind: OpKind, sources: &[PathBuf], dest: Option<&Path>, p: &Progress) {
         }
         OpKind::Trash | OpKind::DeletePermanent => {
             let mounts = if kind == OpKind::DeletePermanent {
-                mount_points()
+                // a permanent delete never empties a mounted drive
+                crate::drives::mount_points()
             } else {
                 HashSet::new()
             };
@@ -507,39 +508,6 @@ fn run(kind: OpKind, sources: &[PathBuf], dest: Option<&Path>, p: &Progress) {
             }
         }
     }
-}
-
-/// Mount points (from `/proc/self/mountinfo`), so that a permanent delete never empties a mounted drive.
-fn mount_points() -> HashSet<PathBuf> {
-    fs::read_to_string("/proc/self/mountinfo")
-        .map(|s| parse_mountinfo(&s))
-        .unwrap_or_default()
-}
-
-fn parse_mountinfo(s: &str) -> HashSet<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    s.lines()
-        .filter_map(|l| l.split(' ').nth(4))
-        .map(|f| {
-            // spaces, tabs, newlines and backslashes are written as \ooo
-            let b = f.as_bytes();
-            let mut out = Vec::with_capacity(b.len());
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'\\'
-                    && i + 3 < b.len()
-                    && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
-                {
-                    out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
-                    i += 4;
-                } else {
-                    out.push(b[i]);
-                    i += 1;
-                }
-            }
-            PathBuf::from(std::ffi::OsString::from_vec(out))
-        })
-        .collect()
 }
 
 /// Deletes `top` permanently. Keeps going after errors (reporting each), never follows symlinks and never
@@ -692,9 +660,11 @@ fn move_one(src: &Path, target: &Path, size: Option<u64>, p: &Progress, walk: &m
     if p.cancelled() {
         return;
     }
-    let size = size.unwrap_or_else(|| tree_size(src));
     match fsx::rename_noreplace(src, target) {
         Ok(()) => {
+            // measured only now: a nested item that ends up copied (another filesystem) is counted while
+            // copying, and walking it up front at every level would stat each file once per parent folder
+            let size = size.unwrap_or_else(|| tree_size(target));
             p.bytes_done.fetch_add(size, Relaxed);
         }
         // the target exists (merge folders / resolve file conflicts) or is on another filesystem
@@ -1669,15 +1639,6 @@ mod tests {
         );
         fs::set_permissions(d.join("src/zz_locked"), fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn mount_table_is_parsed_with_escapes() {
-        let m = parse_mountinfo(
-            "22 1 0:21 / / rw - ext4 /dev/sda1 rw\n36 22 8:17 / /mnt/my\\040disk rw - vfat /dev/sdb1 rw\n",
-        );
-        assert!(m.contains(Path::new("/")));
-        assert!(m.contains(Path::new("/mnt/my disk")));
     }
 
     /// Leftovers of a crashed wincom are removed; parts of a running one (ours) are not.

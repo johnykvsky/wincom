@@ -33,26 +33,6 @@ pub(super) enum Modal {
     About,
 }
 
-pub(super) enum InputKindRef {
-    Copy(Vec<PathBuf>),
-    Move(Vec<PathBuf>),
-    MkDir,
-    Rename(PathBuf, String),
-    SelectMask(bool),
-    Link(PathBuf, bool),
-}
-
-pub(super) fn modal_kind(k: &InputKind) -> InputKindRef {
-    match k {
-        InputKind::Copy(v) => InputKindRef::Copy(v.clone()),
-        InputKind::Move(v) => InputKindRef::Move(v.clone()),
-        InputKind::MkDir => InputKindRef::MkDir,
-        InputKind::Rename(p, t) => InputKindRef::Rename(p.clone(), t.clone()),
-        InputKind::SelectMask(s) => InputKindRef::SelectMask(*s),
-        InputKind::Link(p, h) => InputKindRef::Link(p.clone(), *h),
-    }
-}
-
 impl App {
     pub(super) fn show_modal(&mut self, ctx: &egui::Context) {
         let Some(mut modal) = self.modal.take() else {
@@ -122,9 +102,9 @@ impl App {
                     keep = false;
                 }
                 if ok {
-                    keep = false;
-                    let text = text.clone();
-                    self.finish_input(modal_kind(kind), text, queued);
+                    keep = false; // the modal is dropped, so its kind and text can be moved out
+                    let kind = std::mem::replace(kind, InputKind::MkDir);
+                    self.finish_input(kind, std::mem::take(text), queued);
                 }
             }
             Modal::Confirm {
@@ -200,22 +180,22 @@ impl App {
         }
     }
 
-    pub(super) fn finish_input(&mut self, kind: InputKindRef, text: String, queued: bool) {
+    pub(super) fn finish_input(&mut self, kind: InputKind, text: String, queued: bool) {
         let cwd = self.cwd();
         let h = self.hidden();
         if text.trim().is_empty() {
             return;
         }
         match kind {
-            InputKindRef::Copy(src) => {
+            InputKind::Copy(src) => {
                 let d = expand(&text, &self.other_tab().path.clone());
                 self.start_op(OpKind::Copy, src, Some(d), !queued);
             }
-            InputKindRef::Move(src) => {
+            InputKind::Move(src) => {
                 let d = expand(&text, &self.other_tab().path.clone());
                 self.start_op(OpKind::Move, src, Some(d), !queued);
             }
-            InputKindRef::Link(target, hard) => {
+            InputKind::Link(target, hard) => {
                 let mut link = expand(&text, &self.other_tab().path.clone());
                 if link.is_dir() {
                     if let Some(n) = target.file_name() {
@@ -229,11 +209,11 @@ impl App {
                     Err(e) => self.msg("Error", format!("{}: {e}", link.display())),
                 }
             }
-            InputKindRef::SelectMask(sel) => {
+            InputKind::SelectMask(sel) => {
                 self.last_mask = text.clone();
                 self.apply_mask(sel, &text);
             }
-            InputKindRef::MkDir => {
+            InputKind::MkDir => {
                 let p = cwd.join(text.trim());
                 if wincom_core::fsx::exists(&p) {
                     return self.msg("Error", format!("{} already exists", p.display()));
@@ -246,7 +226,7 @@ impl App {
                     Err(e) => self.msg("Error", e.to_string()),
                 }
             }
-            InputKindRef::Rename(from, original) => {
+            InputKind::Rename(from, original) => {
                 let Some(to) = rename_target(&text, &original, &cwd) else {
                     return;
                 };

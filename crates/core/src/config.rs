@@ -213,13 +213,27 @@ impl Config {
 
     /// [`Config::set_bool`] for a given file.
     pub fn set_bool_at(path: &Path, key: &str, val: bool) {
+        Self::set_value_at(path, key, &val.to_string())
+    }
+
+    /// Sets one string key in config.json, like [`Config::set_bool`].
+    pub fn set_string(key: &str, val: &str) {
+        Self::set_string_at(&config_dir().join("config.json"), key, val)
+    }
+
+    /// [`Config::set_string`] for a given file.
+    pub fn set_string_at(path: &Path, key: &str, val: &str) {
+        Self::set_value_at(path, key, &serde_json::Value::from(val).to_string())
+    }
+
+    fn set_value_at(path: &Path, key: &str, json: &str) {
         // a file that cannot be read now (permissions, I/O error) must not be replaced by a one-key file
         let txt = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(_) => return,
         };
-        if let Some(new) = set_bool_text(&txt, key, val) {
+        if let Some(new) = set_value_text(&txt, key, json) {
             let _ = crate::fsx::write_atomic(path, new.as_bytes());
         }
     }
@@ -417,6 +431,30 @@ impl State {
 
 /// Returns `txt` with the boolean `key` set to `val` (replaced in place, or inserted at the top).
 pub fn set_bool_text(txt: &str, key: &str, val: bool) -> Option<String> {
+    set_value_text(txt, key, &val.to_string())
+}
+
+/// Length of the JSON scalar (string, bool, number, null) at the start of `s`.
+fn scalar_len(s: &str) -> usize {
+    if let Some(body) = s.strip_prefix('"') {
+        let mut escaped = false;
+        for (i, c) in body.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => return i + 2,
+                _ => {}
+            }
+        }
+        s.len()
+    } else {
+        s.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')))
+            .unwrap_or(s.len())
+    }
+}
+
+/// Returns `txt` with `key` set to the JSON scalar `json` (replaced in place, or inserted at the top).
+pub fn set_value_text(txt: &str, key: &str, json: &str) -> Option<String> {
     let pat = format!("\"{key}\"");
     match txt.find(&pat) {
         Some(i) => {
@@ -424,19 +462,24 @@ pub fn set_bool_text(txt: &str, key: &str, val: bool) -> Option<String> {
             let vstart = after + txt[after..].find(':')? + 1;
             let rest = &txt[vstart..];
             let ws = rest.len() - rest.trim_start().len();
-            let vlen = rest[ws..]
-                .find(|c: char| !c.is_ascii_alphabetic())
-                .unwrap_or(rest.len() - ws);
+            let vlen = scalar_len(&rest[ws..]);
             Some(format!(
                 "{} {}{}",
                 &txt[..vstart],
-                val,
+                json,
                 &txt[vstart + ws + vlen..]
             ))
         }
-        None => txt
-            .find('{')
-            .map(|i| format!("{}\n  \"{key}\": {val},{}", &txt[..=i], &txt[i + 1..])),
+        None => txt.find('{').map(|i| {
+            let rest = &txt[i + 1..];
+            // no trailing comma when the object is empty
+            let comma = if rest.trim_start().starts_with('}') {
+                ""
+            } else {
+                ","
+            };
+            format!("{}\n  \"{key}\": {json}{comma}{rest}", &txt[..=i])
+        }),
     }
 }
 
@@ -459,6 +502,18 @@ mod tests {
                 .as_bool()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn set_string_in_place_and_into_an_empty_object() {
+        let t = "{\n  \"theme\": \"da\\\"rk\",\n  \"x\": 1\n}";
+        let r = set_value_text(t, "theme", "\"light\"").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&r).unwrap();
+        assert_eq!(v["theme"], "light");
+        assert_eq!(v["x"], 1);
+        let r = set_value_text("{}", "theme", "\"light\"").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&r).unwrap();
+        assert_eq!(v["theme"], "light");
     }
 
     fn tmp(n: &str) -> std::path::PathBuf {

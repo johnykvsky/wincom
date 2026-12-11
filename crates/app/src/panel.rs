@@ -1,7 +1,7 @@
 use crate::theme::Pal;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Vec2};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -459,6 +459,81 @@ fn draw_icon(p: &egui::Painter, c: egui::Pos2, s: f32, e: &Entry, pal: &Pal, fg:
     }
 }
 
+/// What every part of a panel is drawn with.
+struct DrawCtx<'a> {
+    pal: &'a Pal,
+    font: FontId,
+    /// which panel (0 = left), for widget ids
+    idx: usize,
+    active: bool,
+    row_h: f32,
+    width: f32,
+}
+
+impl DrawCtx<'_> {
+    fn text_width(&self, ui: &egui::Ui, s: &str) -> f32 {
+        ui.painter()
+            .layout_no_wrap(s.to_string(), self.font.clone(), Color32::WHITE)
+            .size()
+            .x
+    }
+
+    /// A full-width strip of the panel's header background.
+    fn strip(&self, ui: &mut egui::Ui, h: f32, sense: Sense) -> (Rect, egui::Response) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(self.width, h), sense);
+        ui.painter().rect_filled(rect, 0.0, self.pal.header_bg);
+        (rect, resp)
+    }
+
+    /// A small rounded button inside a strip (drive buttons, quick jumps).
+    fn bar_button(
+        &self,
+        ui: &egui::Ui,
+        r: Rect,
+        id: egui::Id,
+        label: &str,
+        current: bool,
+        hint: Option<String>,
+    ) -> bool {
+        let mut resp = ui.interact(r, id, Sense::click());
+        if let Some(h) = hint {
+            resp = resp.on_hover_text(h);
+        }
+        let fill = if current {
+            self.pal.cursor_bg
+        } else if resp.hovered() {
+            self.pal.row_alt
+        } else {
+            self.pal.path_inactive_bg
+        };
+        ui.painter().rect_filled(r, 3.0, fill);
+        let col = if current {
+            self.pal.cursor_text
+        } else {
+            self.pal.text
+        };
+        ui.painter_at(r).text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            label,
+            self.font.clone(),
+            col,
+        );
+        resp.clicked()
+    }
+}
+
+/// Horizontal layout of the columns Name | Ext | Size | Date | Attr.
+struct Columns {
+    /// left edge of each column, plus the right edge of the last one
+    xs: [f32; 6],
+    visible: [bool; 5],
+    last_visible: usize,
+}
+
+/// Inner padding of a column.
+const PAD: f32 = 12.0;
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui: &mut egui::Ui,
@@ -473,654 +548,636 @@ pub fn draw(
     quick: Option<(&str, bool)>,
 ) -> PanelEvent {
     let mut ev = PanelEvent::default();
-    let font = FontId::proportional(size);
-    let cw = ui
-        .painter()
-        .layout_no_wrap("0".into(), font.clone(), Color32::WHITE)
-        .size()
-        .x;
     egui::Frame::new()
         .stroke(egui::Stroke::new(1.0, pal.border))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            let width = ui.available_width();
-            let active_tab = panel.active;
-
-            // drive bar: Home + mounted drives; click to open in this panel
-            {
-                let (bar, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
-                ui.painter().rect_filled(bar, 0.0, pal.header_bg);
-                let cur = drives::containing(drives, &panel.tabs[active_tab].path);
-                let mut entries: Vec<(String, Option<PathBuf>, Option<usize>)> = vec![];
-                if let Some(h) = dirs::home_dir() {
-                    entries.push(("Home".into(), Some(h), None));
-                }
-                for (i, d) in drives.iter().enumerate() {
-                    entries.push((d.label.clone(), Some(d.mount.clone()), Some(i)));
-                }
-                let mut x = bar.left() + 6.0;
-                for (k, (label, target, di)) in entries.iter().enumerate() {
-                    let is_cur = di.is_some() && *di == cur;
-                    let w = ui
-                        .painter()
-                        .layout_no_wrap(label.clone(), font.clone(), Color32::WHITE)
-                        .size()
-                        .x
-                        + 24.0;
-                    if x + w > bar.right() - 4.0 {
-                        break;
-                    }
-                    let r = Rect::from_min_size(
-                        egui::pos2(x, bar.top() + 3.0),
-                        Vec2::new(w, row_h - 6.0),
-                    );
-                    let mut resp =
-                        ui.interact(r, ui.make_persistent_id(("drive", idx, k)), Sense::click());
-                    if let Some(i) = di {
-                        let d = &drives[*i];
-                        resp = resp.on_hover_text(format!(
-                            "{}\n{} ({})",
-                            d.mount.display(),
-                            d.device,
-                            d.fstype
-                        ));
-                    }
-                    let fill = if is_cur {
-                        pal.cursor_bg
-                    } else if resp.hovered() {
-                        pal.row_alt
-                    } else {
-                        pal.path_inactive_bg
-                    };
-                    ui.painter().rect_filled(r, 3.0, fill);
-                    let col = if is_cur { pal.cursor_text } else { pal.text };
-                    ui.painter_at(r).text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        font.clone(),
-                        col,
-                    );
-                    if resp.clicked() {
-                        ev.drive_click = target.clone();
-                        ev.activate = true;
-                    }
-                    x += w + 4.0;
-                }
-            }
-
-            // free space (like the drive line in Total Commander)
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
-            ui.painter().rect_filled(rect, 0.0, pal.header_bg);
-            let space = match panel.tabs[active_tab].space {
-                Some((f, t)) => format!(
-                    "{} of {} free",
-                    entry::format_size(f),
-                    entry::format_size(t)
-                ),
-                None => String::new(),
+            let c = DrawCtx {
+                pal,
+                font: FontId::proportional(size),
+                idx,
+                active,
+                row_h,
+                width: ui.available_width(),
             };
-            ui.painter_at(rect).text(
-                rect.left_center() + Vec2::new(10.0, 0.0),
-                Align2::LEFT_CENTER,
-                space,
-                font.clone(),
-                pal.header_text,
-            );
-            // quick jumps at the right end, like Double Commander: root, home, the other panel's folder
-            {
-                // the arrow points at this panel: the folder comes over from the other side
-                let other = if idx == 0 { "<" } else { ">" };
-                let buttons: [(&str, &str, u8); 3] = [
-                    ("/", "Go to the root folder", 0),
-                    ("~", "Go to the home folder", 1),
-                    (
-                        other,
-                        if idx == 0 {
-                            "Show the right panel's folder here"
-                        } else {
-                            "Show the left panel's folder here"
-                        },
-                        2,
-                    ),
-                ];
-                let bw = (row_h * 1.15).round();
-                let mut x = rect.right() - 4.0 - bw * 3.0 - 2.0 * 3.0;
-                for (label, hint, what) in buttons {
-                    let r = Rect::from_min_size(
-                        egui::pos2(x, rect.top() + 3.0),
-                        Vec2::new(bw, row_h - 6.0),
-                    );
-                    let b = ui
-                        .interact(
-                            r,
-                            ui.make_persistent_id(("jump", idx, what)),
-                            Sense::click(),
-                        )
-                        .on_hover_text(hint);
-                    let fill = if b.hovered() {
-                        pal.row_alt
-                    } else {
-                        pal.path_inactive_bg
-                    };
-                    ui.painter().rect_filled(r, 3.0, fill);
-                    ui.painter_at(r).text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        font.clone(),
-                        pal.text,
-                    );
-                    if b.clicked() {
-                        ev.activate = true;
-                        match what {
-                            0 => ev.drive_click = Some(PathBuf::from("/")),
-                            1 => ev.drive_click = dirs::home_dir(),
-                            _ => ev.goto_other = true,
-                        }
-                    }
-                    x += bw + 2.0;
-                }
-            }
-            if resp.clicked() {
-                ev.activate = true;
-            }
-
-            // tabs
+            let tab_path = panel.tabs[panel.active].path.clone();
+            drive_bar(ui, &c, drives, &tab_path, &mut ev);
+            space_bar(ui, &c, panel.tabs[panel.active].space, &mut ev);
             if panel.tabs.len() > 1 {
-                let th = (row_h * 0.95).round();
-                let (trect, _) = ui.allocate_exact_size(Vec2::new(width, th), Sense::hover());
-                ui.painter().rect_filled(trect, 0.0, pal.header_bg);
-                let mut x = trect.left() + 4.0;
-                for (i, t) in panel.tabs.iter().enumerate() {
-                    let sel = i == panel.active;
-                    let col = if sel { pal.text } else { pal.header_text };
-                    let title = t.title();
-                    let w = (ui
-                        .painter()
-                        .layout_no_wrap(title.clone(), font.clone(), col)
-                        .size()
-                        .x
-                        + 28.0)
-                        .min(220.0);
-                    let r = Rect::from_min_size(
-                        egui::pos2(x, trect.top() + 3.0),
-                        Vec2::new(w, th - 3.0),
-                    );
-                    let resp =
-                        ui.interact(r, ui.make_persistent_id(("tab", idx, i)), Sense::click());
-                    let fill = if sel {
-                        pal.list_bg
-                    } else if resp.hovered() {
-                        pal.row_alt
-                    } else {
-                        pal.path_inactive_bg
-                    };
-                    ui.painter().rect_filled(
-                        r,
-                        egui::CornerRadius {
-                            nw: 4,
-                            ne: 4,
-                            sw: 0,
-                            se: 0,
-                        },
-                        fill,
-                    );
-                    if sel {
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(r.min, Vec2::new(w, 2.0)),
-                            0.0,
-                            pal.path_active_bg,
-                        );
-                    }
-                    ui.painter_at(r).text(
-                        egui::pos2(r.left() + 14.0, r.center().y + 1.0),
-                        Align2::LEFT_CENTER,
-                        title,
-                        font.clone(),
-                        col,
-                    );
-                    if resp.clicked() {
-                        ev.tab_click = Some(i);
-                    }
-                    x += w + 2.0;
-                }
+                tab_bar(ui, &c, panel, &mut ev);
             }
-            let tab = &mut panel.tabs[active_tab];
-
-            // path bar
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
-            let (bg, fg) = if active {
-                (pal.path_active_bg, pal.path_active_text)
-            } else {
-                (pal.path_inactive_bg, pal.path_inactive_text)
-            };
-            ui.painter().rect_filled(rect, 0.0, bg);
-            if let Some((text, first)) = path_edit {
-                // in-place path editing (F2 on "..", Ctrl+L)
-                ui.painter().rect_filled(rect, 0.0, pal.list_bg);
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(rect.shrink2(Vec2::new(4.0, 2.0)))
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                let out = egui::TextEdit::singleline(text)
-                    .font(font.clone())
-                    .frame(egui::Frame::NONE)
-                    .desired_width(f32::INFINITY)
-                    .show(&mut child);
-                if *first {
-                    out.response.request_focus();
-                    let mut st = out.state.clone();
-                    let n = text.chars().count();
-                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(0),
-                        egui::text::CCursor::new(n),
-                    )));
-                    st.store(ui.ctx(), out.response.id);
-                    *first = false;
-                } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    ev.path_cancel = true;
-                } else if out.response.lost_focus() {
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        ev.path_commit = true
-                    } else {
-                        ev.path_cancel = true
-                    }
-                }
-                ui.painter().rect_stroke(
-                    rect,
-                    0.0,
-                    egui::Stroke::new(1.0, pal.path_active_bg),
-                    egui::StrokeKind::Inside,
-                );
-            } else {
-                ui.painter_at(rect).text(
-                    rect.left_center() + Vec2::new(10.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    tab.path.display().to_string(),
-                    font.clone(),
-                    fg,
-                );
-                if resp.clicked() {
-                    ev.activate = true;
-                }
-            }
-
-            // columns: Name | Ext | Size | Date | Attr. Widths and visibility are per panel (drag the header borders, right-click
-            // the header to choose columns). Name fills the remaining space unless it was resized; the last visible column stretches.
-            let pad = 12.0;
-            let view = &mut panel.view;
-            let full = view.size_full;
-            let defaults = [
-                0.0,
-                cw * 5.0 + pad * 2.0,
-                cw * if full { 14.0 } else { 8.0 } + pad * 2.0,
-                cw * 16.0 + pad * 2.0,
-                cw * 10.0 + pad * 2.0,
-            ];
-            let visible = [true, view.show[0], view.show[1], view.show[2], view.show[3]];
-            let mut w = [0.0f32; 5];
-            for i in 1..5 {
-                if visible[i] {
-                    w[i] = if view.widths[i] > 0.0 {
-                        view.widths[i]
-                    } else {
-                        defaults[i]
-                    };
-                }
-            }
-            w[0] = if view.widths[0] > 0.0 {
-                view.widths[0]
-            } else {
-                (width - w.iter().sum::<f32>()).max(60.0)
-            };
-            let mut xs = [0.0f32; 6];
-            for i in 0..5 {
-                xs[i + 1] = xs[i] + w[i];
-            }
-            if xs[5] < width {
-                // give the slack to the last visible column
-                let last = (0..5).rev().find(|&i| visible[i]).unwrap_or(0);
-                for x in xs.iter_mut().skip(last + 1) {
-                    *x = width;
-                }
-            }
-
-            // header
-            let hh = row_h * 0.9;
-            let (hrect, _) = ui.allocate_exact_size(Vec2::new(width, hh), Sense::hover());
-            ui.painter().rect_filled(hrect, 0.0, pal.header_bg);
-            ui.painter().line_segment(
-                [hrect.left_bottom(), hrect.right_bottom()],
-                egui::Stroke::new(1.0, pal.grid),
-            );
-            let titles = [
-                ("Name", Some(SortKey::Name)),
-                ("Ext", Some(SortKey::Ext)),
-                ("Size", Some(SortKey::Size)),
-                ("Date", Some(SortKey::Date)),
-                ("Attr", None),
-            ];
-            let last_visible = (0..5).rev().find(|&i| visible[i]).unwrap_or(0);
-            for (i, (t, key)) in titles.iter().enumerate() {
-                if xs[i + 1] <= xs[i] {
-                    continue;
-                }
-                let r = Rect::from_min_max(
-                    hrect.min + Vec2::new(xs[i], 0.0),
-                    hrect.min + Vec2::new(xs[i + 1], hh),
-                );
-                let resp = ui.interact(r, ui.make_persistent_id(("hdr", idx, i)), Sense::click());
-                let mut label = t.to_string();
-                if let Some(k) = key {
-                    if *k == tab.sort.key {
-                        label += if tab.sort.reverse { " ↑" } else { " ↓" };
-                    }
-                }
-                let (al, x) = if i == 2 {
-                    (Align2::RIGHT_CENTER, r.right() - pad)
-                } else {
-                    (Align2::LEFT_CENTER, r.left() + pad)
-                };
-                let col = if resp.hovered() {
-                    pal.text
-                } else {
-                    pal.header_text
-                };
-                ui.painter_at(r)
-                    .text(egui::pos2(x, r.center().y), al, label, font.clone(), col);
-                if resp.clicked() {
-                    if let Some(k) = key {
-                        ev.sort = Some(*k);
-                        ev.activate = true;
-                    }
-                }
-                resp.context_menu(|ui| {
-                    ui.label("Columns");
-                    for (k, name) in ["Ext", "Size", "Date", "Attr"].iter().enumerate() {
-                        ui.checkbox(&mut view.show[k], *name);
-                    }
-                    ui.separator();
-                    ui.checkbox(&mut view.size_full, "Exact size (bytes)");
-                    if ui.button("Reset column widths").clicked() {
-                        view.widths = [0.0; 5];
-                        ui.close();
-                    }
-                });
-            }
-            // drag handles on the borders between columns
-            for i in 0..5 {
-                if !visible[i] || i == last_visible {
-                    continue;
-                }
-                let x = hrect.left() + xs[i + 1];
-                let hr = Rect::from_min_max(
-                    egui::pos2(x - 4.0, hrect.top()),
-                    egui::pos2(x + 4.0, hrect.bottom()),
-                );
-                let resp = ui.interact(
-                    hr,
-                    ui.make_persistent_id(("hdr_resize", idx, i)),
-                    Sense::click_and_drag(),
-                );
-                if resp.hovered() || resp.dragged() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                }
-                if resp.dragged() {
-                    view.widths[i] = (xs[i + 1] - xs[i] + resp.drag_delta().x).max(30.0);
-                }
-                if resp.double_clicked() {
-                    view.widths[i] = 0.0;
-                }
-                if x < hrect.right() {
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(x, hrect.top() + 3.0),
-                            egui::pos2(x, hrect.bottom() - 3.0),
-                        ],
-                        egui::Stroke::new(
-                            1.0,
-                            pal.grid
-                                .gamma_multiply(if resp.hovered() { 2.0 } else { 0.6 }),
-                        ),
-                    );
-                }
-            }
-
-            // list
-            let list_h = (ui.available_height() - row_h).max(row_h * 3.0);
-            let n = tab.entries.len();
-            let mut sa = egui::ScrollArea::vertical()
-                .id_salt(("list", idx))
-                .auto_shrink([false, false])
-                .max_height(list_h);
-            if tab.want_scroll {
-                let top = tab.cursor as f32 * row_h;
-                let mut off = tab.offset;
-                if top < off {
-                    off = top
-                } else if top + row_h > off + tab.view_h {
-                    off = top + row_h - tab.view_h
-                }
-                sa = sa.vertical_scroll_offset(off.max(0.0));
-                tab.want_scroll = false;
-            }
-            let (mut clicked, mut dbl, mut ctrl_click) = (None, None, None);
-            let mut context: Option<(usize, egui::Pos2)> = None;
-            let out = egui::Frame::new().fill(pal.list_bg).show(ui, |ui| {
-                ui.set_min_height(list_h);
-                sa.show_rows(ui, row_h, n, |ui, range| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    for i in range {
-                        let e = &tab.entries[i];
-                        let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), row_h),
-                            Sense::click(),
-                        );
-                        let is_cursor = i == tab.cursor;
-                        let marked = tab.selected.contains(&e.name);
-                        let (mut fg, mark) = if active {
-                            (pal.text, pal.mark)
-                        } else {
-                            (pal.text, pal.inactive_mark)
-                        };
-                        if is_cursor {
-                            let (cb, ct) = if active {
-                                (pal.cursor_bg, pal.cursor_text)
-                            } else {
-                                (pal.inactive_cursor_bg, pal.inactive_cursor_text)
-                            };
-                            ui.painter().rect_filled(rect, 0.0, cb);
-                            fg = ct;
-                        } else if i % 2 == 1 {
-                            ui.painter().rect_filled(rect, 0.0, pal.row_alt);
-                        }
-                        if marked {
-                            fg = mark;
-                        }
-                        let p = ui.painter_at(rect);
-                        let cell = |c: usize| {
-                            Rect::from_min_max(
-                                egui::pos2(rect.left() + xs[c], rect.top()),
-                                egui::pos2(rect.left() + xs[c + 1], rect.bottom()),
-                            )
-                        };
-                        let icon = row_h * 0.58;
-                        draw_icon(
-                            &p,
-                            egui::pos2(rect.left() + pad + icon * 0.5, rect.center().y),
-                            icon,
-                            e,
-                            pal,
-                            fg,
-                        );
-                        let (stem, ext) = if e.is_dir {
-                            (e.name.as_str(), "")
-                        } else {
-                            (e.stem(), e.ext())
-                        };
-                        let mut name = if e.is_dir {
-                            format!("[{stem}]")
-                        } else {
-                            stem.to_string()
-                        };
-                        if e.is_link {
-                            name.push_str(" →");
-                        }
-                        let size_s = match (e.is_dir, tab.size_jobs.get(&e.name)) {
-                            (true, Some(j)) => format!(
-                                "{}{}",
-                                fmt_size(j.bytes.load(Relaxed), full),
-                                if j.done.load(Relaxed) { "" } else { "…" }
-                            ),
-                            (true, None) => "<DIR>".to_string(),
-                            _ => fmt_size(e.size, full),
-                        };
-                        let date = if e.is_parent {
-                            String::new()
-                        } else {
-                            fmt_date(e.mtime)
-                        };
-                        let cols: [(String, bool); 5] = [
-                            (name, false),
-                            (ext.to_string(), false),
-                            (size_s, true),
-                            (date, false),
-                            (e.attr_string(), false),
-                        ];
-                        for (c, (s, right)) in cols.iter().enumerate() {
-                            let r = cell(c);
-                            if r.width() <= 0.0 {
-                                continue;
-                            }
-                            let pc = p.with_clip_rect(r);
-                            let lx = if c == 0 {
-                                r.left() + pad + icon + 8.0
-                            } else {
-                                r.left() + pad
-                            };
-                            if *right {
-                                pc.text(
-                                    egui::pos2(r.right() - pad, r.center().y),
-                                    Align2::RIGHT_CENTER,
-                                    s,
-                                    font.clone(),
-                                    fg,
-                                );
-                            } else {
-                                pc.text(
-                                    egui::pos2(lx, r.center().y),
-                                    Align2::LEFT_CENTER,
-                                    s,
-                                    font.clone(),
-                                    fg,
-                                );
-                            }
-                            if c > 0 {
-                                p.line_segment(
-                                    [r.left_top(), r.left_bottom()],
-                                    egui::Stroke::new(1.0, pal.grid.gamma_multiply(0.5)),
-                                );
-                            }
-                        }
-                        if resp.clicked() {
-                            if resp.ctx.input(|i| i.modifiers.ctrl) {
-                                ctrl_click = Some(i)
-                            } else {
-                                clicked = Some(i)
-                            }
-                        }
-                        if resp.double_clicked() {
-                            dbl = Some(i);
-                        }
-                        if resp.secondary_clicked() {
-                            context = resp.interact_pointer_pos().map(|p| (i, p));
-                        }
-                    }
-                })
-            });
-            let so = out.inner;
-            tab.offset = so.state.clamped_offset().y;
-            tab.view_h = so.inner_rect.height();
-            tab.page_rows = ((tab.view_h / row_h) as usize).max(1);
-            if let Some(i) = clicked {
-                tab.cursor = i;
-                ev.activate = true;
-            }
-            if let Some(i) = ctrl_click {
-                tab.cursor = i;
-                tab.toggle_select(i);
-                ev.activate = true;
-            }
-            if let Some((i, pos)) = context {
-                // like Total Commander: the clicked row gets the cursor; an existing selection is kept
-                tab.cursor = i;
-                ev.activate = true;
-                ev.context = Some((i, pos));
-            }
-            if let Some(i) = dbl {
-                tab.cursor = i;
-                ev.activate = true;
-                ev.open = true;
-            }
-
-            // status line
-            let (frect, fresp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
-            if fresp.clicked() {
-                ev.activate = true;
-            }
-            ui.painter().rect_filled(frect, 0.0, pal.header_bg);
-            let t = tab.totals();
-            let line = if tab.loading.is_some() {
-                "Loading...".to_string()
-            } else if let Some(err) = &tab.error {
-                err.clone()
-            } else {
-                format!(
-                    "{} / {} in {} / {} file(s), {} / {} dir(s)",
-                    entry::format_size(t.sel_size),
-                    entry::format_size(t.size),
-                    t.sel_files,
-                    t.files,
-                    t.sel_dirs,
-                    t.dirs
-                )
-            };
-            let c = if tab.error.is_some() {
-                pal.error
-            } else {
-                pal.header_text
-            };
-            let (line, c) = match quick {
-                Some((q, miss)) => {
-                    ui.painter().rect_filled(
-                        frect,
-                        0.0,
-                        if miss {
-                            pal.error.gamma_multiply(0.5)
-                        } else {
-                            pal.cursor_bg
-                        },
-                    );
-                    (
-                        format!(
-                            "Quick search: {q}▏      (Esc cancel   ↑↓ next match   Enter open)"
-                        ),
-                        pal.cursor_text,
-                    )
-                }
-                None => (line, c),
-            };
-            ui.painter_at(frect).text(
-                frect.left_center() + Vec2::new(10.0, 0.0),
-                Align2::LEFT_CENTER,
-                line,
-                font,
-                c,
-            );
+            path_bar(ui, &c, &tab_path, path_edit, &mut ev);
+            let cols = columns(ui, &c, &panel.view);
+            let tab = &mut panel.tabs[panel.active];
+            header(ui, &c, &cols, &mut panel.view, tab.sort, &mut ev);
+            list(ui, &c, &cols, tab, panel.view.size_full, &mut ev);
+            status_line(ui, &c, tab, quick, &mut ev);
         });
     ev
+}
+
+/// Home + mounted drives; a click opens one in this panel.
+fn drive_bar(ui: &mut egui::Ui, c: &DrawCtx, drives: &[Drive], path: &Path, ev: &mut PanelEvent) {
+    let (bar, _) = c.strip(ui, c.row_h, Sense::hover());
+    let cur = drives::containing(drives, path);
+    let mut entries: Vec<(String, PathBuf, Option<usize>)> = vec![];
+    if let Some(h) = dirs::home_dir() {
+        entries.push(("Home".into(), h, None));
+    }
+    for (i, d) in drives.iter().enumerate() {
+        entries.push((d.label.clone(), d.mount.clone(), Some(i)));
+    }
+    let mut x = bar.left() + 6.0;
+    for (k, (label, target, di)) in entries.into_iter().enumerate() {
+        let w = c.text_width(ui, &label) + 24.0;
+        if x + w > bar.right() - 4.0 {
+            break;
+        }
+        let r = Rect::from_min_size(egui::pos2(x, bar.top() + 3.0), Vec2::new(w, c.row_h - 6.0));
+        let hint = di.map(|i| {
+            let d = &drives[i];
+            format!("{}\n{} ({})", d.mount.display(), d.device, d.fstype)
+        });
+        let is_cur = di.is_some() && di == cur;
+        if c.bar_button(
+            ui,
+            r,
+            ui.make_persistent_id(("drive", c.idx, k)),
+            &label,
+            is_cur,
+            hint,
+        ) {
+            ev.drive_click = Some(target);
+            ev.activate = true;
+        }
+        x += w + 4.0;
+    }
+}
+
+/// Free space (like the drive line in Total Commander), and quick jumps at the right end like Double
+/// Commander: root, home, the other panel's folder.
+fn space_bar(ui: &mut egui::Ui, c: &DrawCtx, space: Option<(u64, u64)>, ev: &mut PanelEvent) {
+    let (rect, resp) = c.strip(ui, c.row_h, Sense::click());
+    let space = match space {
+        Some((f, t)) => format!(
+            "{} of {} free",
+            entry::format_size(f),
+            entry::format_size(t)
+        ),
+        None => String::new(),
+    };
+    ui.painter_at(rect).text(
+        rect.left_center() + Vec2::new(10.0, 0.0),
+        Align2::LEFT_CENTER,
+        space,
+        c.font.clone(),
+        c.pal.header_text,
+    );
+    // the arrow points at this panel: the folder comes over from the other side
+    let (other, other_hint) = if c.idx == 0 {
+        ("<", "Show the right panel's folder here")
+    } else {
+        (">", "Show the left panel's folder here")
+    };
+    let buttons: [(&str, &str, u8); 3] = [
+        ("/", "Go to the root folder", 0),
+        ("~", "Go to the home folder", 1),
+        (other, other_hint, 2),
+    ];
+    let bw = (c.row_h * 1.15).round();
+    let mut x = rect.right() - 4.0 - bw * 3.0 - 2.0 * 3.0;
+    for (label, hint, what) in buttons {
+        let r = Rect::from_min_size(
+            egui::pos2(x, rect.top() + 3.0),
+            Vec2::new(bw, c.row_h - 6.0),
+        );
+        if c.bar_button(
+            ui,
+            r,
+            ui.make_persistent_id(("jump", c.idx, what)),
+            label,
+            false,
+            Some(hint.into()),
+        ) {
+            ev.activate = true;
+            match what {
+                0 => ev.drive_click = Some(PathBuf::from("/")),
+                1 => ev.drive_click = dirs::home_dir(),
+                _ => ev.goto_other = true,
+            }
+        }
+        x += bw + 2.0;
+    }
+    if resp.clicked() {
+        ev.activate = true;
+    }
+}
+
+/// The tab strip (shown only with more than one tab).
+fn tab_bar(ui: &mut egui::Ui, c: &DrawCtx, panel: &Panel, ev: &mut PanelEvent) {
+    let pal = c.pal;
+    let th = (c.row_h * 0.95).round();
+    let (trect, _) = c.strip(ui, th, Sense::hover());
+    let mut x = trect.left() + 4.0;
+    for (i, t) in panel.tabs.iter().enumerate() {
+        let sel = i == panel.active;
+        let col = if sel { pal.text } else { pal.header_text };
+        let title = t.title();
+        let w = (c.text_width(ui, &title) + 28.0).min(220.0);
+        let r = Rect::from_min_size(egui::pos2(x, trect.top() + 3.0), Vec2::new(w, th - 3.0));
+        let resp = ui.interact(r, ui.make_persistent_id(("tab", c.idx, i)), Sense::click());
+        let fill = if sel {
+            pal.list_bg
+        } else if resp.hovered() {
+            pal.row_alt
+        } else {
+            pal.path_inactive_bg
+        };
+        ui.painter().rect_filled(
+            r,
+            egui::CornerRadius {
+                nw: 4,
+                ne: 4,
+                sw: 0,
+                se: 0,
+            },
+            fill,
+        );
+        if sel {
+            ui.painter().rect_filled(
+                Rect::from_min_size(r.min, Vec2::new(w, 2.0)),
+                0.0,
+                pal.path_active_bg,
+            );
+        }
+        ui.painter_at(r).text(
+            egui::pos2(r.left() + 14.0, r.center().y + 1.0),
+            Align2::LEFT_CENTER,
+            title,
+            c.font.clone(),
+            col,
+        );
+        if resp.clicked() {
+            ev.tab_click = Some(i);
+        }
+        x += w + 2.0;
+    }
+}
+
+/// The current folder, or the in-place path editor (F2 on "..", Ctrl+L).
+fn path_bar(
+    ui: &mut egui::Ui,
+    c: &DrawCtx,
+    path: &Path,
+    path_edit: Option<&mut (String, bool)>,
+    ev: &mut PanelEvent,
+) {
+    let pal = c.pal;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(c.width, c.row_h), Sense::click());
+    let (bg, fg) = if c.active {
+        (pal.path_active_bg, pal.path_active_text)
+    } else {
+        (pal.path_inactive_bg, pal.path_inactive_text)
+    };
+    ui.painter().rect_filled(rect, 0.0, bg);
+    let Some((text, first)) = path_edit else {
+        ui.painter_at(rect).text(
+            rect.left_center() + Vec2::new(10.0, 0.0),
+            Align2::LEFT_CENTER,
+            path.display().to_string(),
+            c.font.clone(),
+            fg,
+        );
+        if resp.clicked() {
+            ev.activate = true;
+        }
+        return;
+    };
+    ui.painter().rect_filled(rect, 0.0, pal.list_bg);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(Vec2::new(4.0, 2.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let out = egui::TextEdit::singleline(text)
+        .font(c.font.clone())
+        .frame(egui::Frame::NONE)
+        .desired_width(f32::INFINITY)
+        .show(&mut child);
+    if *first {
+        out.response.request_focus();
+        let mut st = out.state.clone();
+        let n = text.chars().count();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(n),
+        )));
+        st.store(ui.ctx(), out.response.id);
+        *first = false;
+    } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ev.path_cancel = true;
+    } else if out.response.lost_focus() {
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            ev.path_commit = true
+        } else {
+            ev.path_cancel = true
+        }
+    }
+    ui.painter().rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0, pal.path_active_bg),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Column widths and visibility are per panel (drag the header borders, right-click the header to choose
+/// columns). Name fills the remaining space unless it was resized; the last visible column stretches.
+fn columns(ui: &egui::Ui, c: &DrawCtx, view: &PanelView) -> Columns {
+    let cw = c.text_width(ui, "0");
+    let width = c.width;
+    let defaults = [
+        0.0,
+        cw * 5.0 + PAD * 2.0,
+        cw * if view.size_full { 14.0 } else { 8.0 } + PAD * 2.0,
+        cw * 16.0 + PAD * 2.0,
+        cw * 10.0 + PAD * 2.0,
+    ];
+    let visible = [true, view.show[0], view.show[1], view.show[2], view.show[3]];
+    let mut w = [0.0f32; 5];
+    for i in 1..5 {
+        if visible[i] {
+            w[i] = if view.widths[i] > 0.0 {
+                view.widths[i]
+            } else {
+                defaults[i]
+            };
+        }
+    }
+    w[0] = if view.widths[0] > 0.0 {
+        view.widths[0]
+    } else {
+        (width - w.iter().sum::<f32>()).max(60.0)
+    };
+    let mut xs = [0.0f32; 6];
+    for i in 0..5 {
+        xs[i + 1] = xs[i] + w[i];
+    }
+    let last_visible = (0..5).rev().find(|&i| visible[i]).unwrap_or(0);
+    if xs[5] < width {
+        // give the slack to the last visible column
+        for x in xs.iter_mut().skip(last_visible + 1) {
+            *x = width;
+        }
+    }
+    Columns {
+        xs,
+        visible,
+        last_visible,
+    }
+}
+
+/// Column titles (click = sort, right click = choose columns) with drag handles between them.
+fn header(
+    ui: &mut egui::Ui,
+    c: &DrawCtx,
+    cols: &Columns,
+    view: &mut PanelView,
+    sort: Sort,
+    ev: &mut PanelEvent,
+) {
+    let (pal, xs) = (c.pal, &cols.xs);
+    let hh = c.row_h * 0.9;
+    let (hrect, _) = c.strip(ui, hh, Sense::hover());
+    ui.painter().line_segment(
+        [hrect.left_bottom(), hrect.right_bottom()],
+        egui::Stroke::new(1.0, pal.grid),
+    );
+    let titles = [
+        ("Name", Some(SortKey::Name)),
+        ("Ext", Some(SortKey::Ext)),
+        ("Size", Some(SortKey::Size)),
+        ("Date", Some(SortKey::Date)),
+        ("Attr", None),
+    ];
+    for (i, (t, key)) in titles.iter().enumerate() {
+        if xs[i + 1] <= xs[i] {
+            continue;
+        }
+        let r = Rect::from_min_max(
+            hrect.min + Vec2::new(xs[i], 0.0),
+            hrect.min + Vec2::new(xs[i + 1], hh),
+        );
+        let resp = ui.interact(r, ui.make_persistent_id(("hdr", c.idx, i)), Sense::click());
+        let mut label = t.to_string();
+        if *key == Some(sort.key) {
+            label += if sort.reverse { " ↑" } else { " ↓" };
+        }
+        let (al, x) = if i == 2 {
+            (Align2::RIGHT_CENTER, r.right() - PAD)
+        } else {
+            (Align2::LEFT_CENTER, r.left() + PAD)
+        };
+        let col = if resp.hovered() {
+            pal.text
+        } else {
+            pal.header_text
+        };
+        ui.painter_at(r)
+            .text(egui::pos2(x, r.center().y), al, label, c.font.clone(), col);
+        if resp.clicked() {
+            if let Some(k) = key {
+                ev.sort = Some(*k);
+                ev.activate = true;
+            }
+        }
+        resp.context_menu(|ui| {
+            ui.label("Columns");
+            for (k, name) in ["Ext", "Size", "Date", "Attr"].iter().enumerate() {
+                ui.checkbox(&mut view.show[k], *name);
+            }
+            ui.separator();
+            ui.checkbox(&mut view.size_full, "Exact size (bytes)");
+            if ui.button("Reset column widths").clicked() {
+                view.widths = [0.0; 5];
+                ui.close();
+            }
+        });
+    }
+    // drag handles on the borders between columns
+    for i in 0..5 {
+        if !cols.visible[i] || i == cols.last_visible {
+            continue;
+        }
+        let x = hrect.left() + xs[i + 1];
+        let hr = Rect::from_min_max(
+            egui::pos2(x - 4.0, hrect.top()),
+            egui::pos2(x + 4.0, hrect.bottom()),
+        );
+        let resp = ui.interact(
+            hr,
+            ui.make_persistent_id(("hdr_resize", c.idx, i)),
+            Sense::click_and_drag(),
+        );
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if resp.dragged() {
+            view.widths[i] = (xs[i + 1] - xs[i] + resp.drag_delta().x).max(30.0);
+        }
+        if resp.double_clicked() {
+            view.widths[i] = 0.0;
+        }
+        if x < hrect.right() {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(x, hrect.top() + 3.0),
+                    egui::pos2(x, hrect.bottom() - 3.0),
+                ],
+                egui::Stroke::new(
+                    1.0,
+                    pal.grid
+                        .gamma_multiply(if resp.hovered() { 2.0 } else { 0.6 }),
+                ),
+            );
+        }
+    }
+}
+
+/// The text of each column for one row.
+fn row_cells(tab: &Tab, e: &Entry, full: bool) -> [(String, bool); 5] {
+    let (stem, ext) = if e.is_dir {
+        (e.name.as_str(), "")
+    } else {
+        (e.stem(), e.ext())
+    };
+    let mut name = if e.is_dir {
+        format!("[{stem}]")
+    } else {
+        stem.to_string()
+    };
+    if e.is_link {
+        name.push_str(" →");
+    }
+    let size_s = match (e.is_dir, tab.size_jobs.get(&e.name)) {
+        (true, Some(j)) => format!(
+            "{}{}",
+            fmt_size(j.bytes.load(Relaxed), full),
+            if j.done.load(Relaxed) { "" } else { "…" }
+        ),
+        (true, None) => "<DIR>".to_string(),
+        _ => fmt_size(e.size, full),
+    };
+    let date = if e.is_parent {
+        String::new()
+    } else {
+        fmt_date(e.mtime)
+    };
+    [
+        (name, false),
+        (ext.to_string(), false),
+        (size_s, true),
+        (date, false),
+        (e.attr_string(), false),
+    ]
+}
+
+/// The file list: rows, scrolling, clicks.
+fn list(
+    ui: &mut egui::Ui,
+    c: &DrawCtx,
+    cols: &Columns,
+    tab: &mut Tab,
+    full: bool,
+    ev: &mut PanelEvent,
+) {
+    let (pal, row_h, xs) = (c.pal, c.row_h, &cols.xs);
+    let list_h = (ui.available_height() - row_h).max(row_h * 3.0);
+    let n = tab.entries.len();
+    let mut sa = egui::ScrollArea::vertical()
+        .id_salt(("list", c.idx))
+        .auto_shrink([false, false])
+        .max_height(list_h);
+    if tab.want_scroll {
+        let top = tab.cursor as f32 * row_h;
+        let mut off = tab.offset;
+        if top < off {
+            off = top
+        } else if top + row_h > off + tab.view_h {
+            off = top + row_h - tab.view_h
+        }
+        sa = sa.vertical_scroll_offset(off.max(0.0));
+        tab.want_scroll = false;
+    }
+    let (mut clicked, mut dbl, mut ctrl_click) = (None, None, None);
+    let mut context: Option<(usize, egui::Pos2)> = None;
+    let out = egui::Frame::new().fill(pal.list_bg).show(ui, |ui| {
+        ui.set_min_height(list_h);
+        sa.show_rows(ui, row_h, n, |ui, range| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            for i in range {
+                let e = &tab.entries[i];
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                let mut fg = pal.text;
+                if i == tab.cursor {
+                    let (cb, ct) = if c.active {
+                        (pal.cursor_bg, pal.cursor_text)
+                    } else {
+                        (pal.inactive_cursor_bg, pal.inactive_cursor_text)
+                    };
+                    ui.painter().rect_filled(rect, 0.0, cb);
+                    fg = ct;
+                } else if i % 2 == 1 {
+                    ui.painter().rect_filled(rect, 0.0, pal.row_alt);
+                }
+                if tab.selected.contains(&e.name) {
+                    fg = if c.active {
+                        pal.mark
+                    } else {
+                        pal.inactive_mark
+                    };
+                }
+                let p = ui.painter_at(rect);
+                let icon = row_h * 0.58;
+                draw_icon(
+                    &p,
+                    egui::pos2(rect.left() + PAD + icon * 0.5, rect.center().y),
+                    icon,
+                    e,
+                    pal,
+                    fg,
+                );
+                for (col, (s, right)) in row_cells(tab, e, full).iter().enumerate() {
+                    let r = Rect::from_min_max(
+                        egui::pos2(rect.left() + xs[col], rect.top()),
+                        egui::pos2(rect.left() + xs[col + 1], rect.bottom()),
+                    );
+                    if r.width() <= 0.0 {
+                        continue;
+                    }
+                    let pc = p.with_clip_rect(r);
+                    if *right {
+                        pc.text(
+                            egui::pos2(r.right() - PAD, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            s,
+                            c.font.clone(),
+                            fg,
+                        );
+                    } else {
+                        let lx = if col == 0 {
+                            r.left() + PAD + icon + 8.0
+                        } else {
+                            r.left() + PAD
+                        };
+                        pc.text(
+                            egui::pos2(lx, r.center().y),
+                            Align2::LEFT_CENTER,
+                            s,
+                            c.font.clone(),
+                            fg,
+                        );
+                    }
+                    if col > 0 {
+                        p.line_segment(
+                            [r.left_top(), r.left_bottom()],
+                            egui::Stroke::new(1.0, pal.grid.gamma_multiply(0.5)),
+                        );
+                    }
+                }
+                if resp.clicked() {
+                    if resp.ctx.input(|i| i.modifiers.ctrl) {
+                        ctrl_click = Some(i)
+                    } else {
+                        clicked = Some(i)
+                    }
+                }
+                if resp.double_clicked() {
+                    dbl = Some(i);
+                }
+                if resp.secondary_clicked() {
+                    context = resp.interact_pointer_pos().map(|p| (i, p));
+                }
+            }
+        })
+    });
+    let so = out.inner;
+    tab.offset = so.state.clamped_offset().y;
+    tab.view_h = so.inner_rect.height();
+    tab.page_rows = ((tab.view_h / row_h) as usize).max(1);
+    if let Some(i) = clicked {
+        tab.cursor = i;
+        ev.activate = true;
+    }
+    if let Some(i) = ctrl_click {
+        tab.cursor = i;
+        tab.toggle_select(i);
+        ev.activate = true;
+    }
+    if let Some((i, pos)) = context {
+        // like Total Commander: the clicked row gets the cursor; an existing selection is kept
+        tab.cursor = i;
+        ev.activate = true;
+        ev.context = Some((i, pos));
+    }
+    if let Some(i) = dbl {
+        tab.cursor = i;
+        ev.activate = true;
+        ev.open = true;
+    }
+}
+
+/// Totals, a load error, or the quick-search prompt.
+fn status_line(
+    ui: &mut egui::Ui,
+    c: &DrawCtx,
+    tab: &mut Tab,
+    quick: Option<(&str, bool)>,
+    ev: &mut PanelEvent,
+) {
+    let pal = c.pal;
+    let (frect, fresp) = c.strip(ui, c.row_h, Sense::click());
+    if fresp.clicked() {
+        ev.activate = true;
+    }
+    let (line, col) = if let Some((q, miss)) = quick {
+        let bg = if miss {
+            pal.error.gamma_multiply(0.5)
+        } else {
+            pal.cursor_bg
+        };
+        ui.painter().rect_filled(frect, 0.0, bg);
+        (
+            format!("Quick search: {q}▏      (Esc cancel   ↑↓ next match   Enter open)"),
+            pal.cursor_text,
+        )
+    } else if tab.loading.is_some() {
+        ("Loading...".to_string(), pal.header_text)
+    } else if let Some(err) = &tab.error {
+        (err.clone(), pal.error)
+    } else {
+        let t = tab.totals();
+        (
+            format!(
+                "{} / {} in {} / {} file(s), {} / {} dir(s)",
+                entry::format_size(t.sel_size),
+                entry::format_size(t.size),
+                t.sel_files,
+                t.files,
+                t.sel_dirs,
+                t.dirs
+            ),
+            pal.header_text,
+        )
+    };
+    ui.painter_at(frect).text(
+        frect.left_center() + Vec2::new(10.0, 0.0),
+        Align2::LEFT_CENTER,
+        line,
+        c.font.clone(),
+        col,
+    );
 }
 
 #[cfg(test)]
