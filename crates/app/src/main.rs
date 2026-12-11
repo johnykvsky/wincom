@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wincom_core::config::{Config, State, Theme};
 use wincom_core::entry::{Sort, SortKey};
+use wincom_core::location::Location;
 use wincom_core::mask::Mask;
 use wincom_core::ops::{self, Decision, OpKind, Progress};
 use wincom_core::queue::{self, JobState};
@@ -46,6 +47,9 @@ struct App {
     ops_window: bool,
     /// quit was refused once because operations are running
     quit_warned: bool,
+    /// quit confirmed while operations ran: they were cancelled, and the app exits once they have stopped
+    /// (and removed their half-written files), or after [`STOP_WAIT`] at the latest
+    stopping: Option<Instant>,
     last_poll: Instant,
     theme_dirty: bool,
     /// (panel index, text, select-all-on-first-frame) while a path bar is being edited
@@ -79,6 +83,10 @@ struct App {
     /// start minimized to the tray: hide on the first frame (eframe shows the window after it)
     start_hidden: bool,
 }
+
+/// How long a quit waits for cancelled operations to stop (e.g. a slow drive finishing a write) before
+/// exiting anyway; anything left half-written is cleaned up by the next copy into that folder.
+const STOP_WAIT: Duration = Duration::from_secs(10);
 
 fn expand(s: &str, base: &Path) -> PathBuf {
     expand_exact(s.trim(), base)
@@ -118,10 +126,10 @@ impl App {
                 .iter()
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
-                .map(|p| Tab::new(p, cfg.show_hidden, sort))
+                .map(|p| Tab::new(p.into(), cfg.show_hidden, sort))
                 .collect();
             if tabs.is_empty() {
-                tabs.push(Tab::new(home.clone(), cfg.show_hidden, sort));
+                tabs.push(Tab::new(home.clone().into(), cfg.show_hidden, sort));
             }
             let active = act.min(tabs.len() - 1);
             Panel {
@@ -153,6 +161,7 @@ impl App {
             queue: Default::default(),
             ops_window: false,
             quit_warned: false,
+            stopping: None,
             last_poll: Instant::now(),
             theme_dirty: false,
             path_edit: None,
@@ -207,12 +216,7 @@ impl App {
     }
 
     fn save_state(&self) {
-        let paths = |p: &Panel| {
-            p.tabs
-                .iter()
-                .map(|t| t.path.display().to_string())
-                .collect::<Vec<_>>()
-        };
+        let paths = |p: &Panel| p.tabs.iter().map(|t| t.loc.display()).collect::<Vec<_>>();
         State {
             left: paths(&self.panels[0]),
             right: paths(&self.panels[1]),
@@ -234,8 +238,39 @@ impl App {
     fn hidden(&self) -> bool {
         self.cfg.show_hidden
     }
-    fn cwd(&mut self) -> PathBuf {
-        self.tab().path.clone()
+    /// Where the active tab is.
+    fn loc(&mut self) -> Location {
+        self.tab().loc.clone()
+    }
+    /// The nearest real folder of the active tab (working directory, base of typed relative paths).
+    fn host_dir(&mut self) -> PathBuf {
+        self.tab().loc.host_dir().to_path_buf()
+    }
+    /// The active tab's folder on disk, for commands that change files there. Where the tab is not a
+    /// folder on disk this tells the user and returns `None`.
+    fn fs_cwd(&mut self) -> Option<PathBuf> {
+        let p = self.tab().loc.fs_dir().map(Path::to_path_buf);
+        if p.is_none() {
+            self.not_here();
+        }
+        p
+    }
+    /// The other panel's folder on disk (copy / move / link target), like [`App::fs_cwd`].
+    fn other_fs_dir(&mut self) -> Option<PathBuf> {
+        let p = self.other_tab().loc.fs_dir().map(Path::to_path_buf);
+        if p.is_none() {
+            self.msg(
+                "Not available here",
+                "The other panel does not show a folder on disk.".into(),
+            );
+        }
+        p
+    }
+    fn not_here(&mut self) {
+        self.msg(
+            "Not available here",
+            "This command works only in a folder on disk.".into(),
+        );
     }
 
     fn msg(&mut self, title: &str, msg: String) {
@@ -266,13 +301,21 @@ impl App {
         self.tab().sources()
     }
 
+    /// Opens the folder `path` in the active tab (nothing happens if it is not a folder).
     fn go(&mut self, path: PathBuf, select: Option<String>) {
-        if !path.is_dir() {
+        if path.is_dir() {
+            self.go_to(path.into(), select);
+        }
+    }
+
+    /// Opens `loc` in the active tab, with the cursor on `select`.
+    fn go_to(&mut self, loc: Location, select: Option<String>) {
+        if !loc.exists() {
             return;
         }
         self.quick = None;
         let h = self.hidden();
-        self.tab().navigate(path, select, h);
+        self.tab().navigate(loc, select, h);
     }
 
     /// Navigates to a typed path; a file path opens its folder with the cursor on the file.
@@ -280,7 +323,7 @@ impl App {
         if text.trim().is_empty() {
             return;
         }
-        let p = expand(text, &self.cwd());
+        let p = expand(text, &self.host_dir());
         let p = std::fs::canonicalize(&p).unwrap_or(p);
         if p.is_dir() {
             self.go(p, None);
@@ -299,11 +342,11 @@ impl App {
 
     fn open_req(&mut self, r: &cli::Req) {
         let p = std::fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone());
-        let (dir, select) = if p.is_dir() {
-            (p, None)
+        let (dir, select): (Location, _) = if p.is_dir() {
+            (p.into(), None)
         } else if p.exists() {
             (
-                p.parent().map(Path::to_path_buf).unwrap_or_default(),
+                p.parent().map(Path::to_path_buf).unwrap_or_default().into(),
                 p.file_name().map(|n| n.to_string_lossy().into_owned()),
             )
         } else {
@@ -319,7 +362,7 @@ impl App {
         };
         let h = self.hidden();
         let panel = &mut self.panels[idx];
-        match panel.tabs.iter().position(|t| t.path == dir) {
+        match panel.tabs.iter().position(|t| t.loc == dir) {
             Some(i) => {
                 panel.active = i;
                 if let Some(n) = select {
@@ -362,11 +405,19 @@ impl App {
         if e.is_parent {
             return "Parent directory".into();
         }
-        let path = e.path_in(&t.path);
+        let Some(path) = t.loc.entry_path(&e) else {
+            return e.name.clone();
+        };
         if let Some((p, m, s, text)) = &self.info {
             if *p == path && *m == e.mtime && *s == e.size {
                 return text.clone();
             }
+        }
+        if e.unknown {
+            return format!(
+                "{}   |   details cannot be read (no permission to look inside this folder?)",
+                e.name
+            );
         }
         let kind = wincom_core::filetype::describe(&path);
         let mut parts = vec![
@@ -401,15 +452,39 @@ impl App {
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
-        if self.queue.active() && !self.quit_warned {
-            self.quit_warned = true;
-            self.msg(
-                "Operations running",
-                "Copy/move/delete operations are still running. Quit again to stop them and exit."
-                    .into(),
-            );
+        if self.stopping.is_some() {
+            return; // already on the way out
+        }
+        if self.queue.active() {
+            if !self.quit_warned {
+                self.quit_warned = true;
+                self.msg(
+                    "Operations running",
+                    "Copy/move/delete operations are still running. Quit again to cancel them and exit.\n\
+                     Files already finished are kept; the one being written is removed."
+                        .into(),
+                );
+                return;
+            }
+            self.queue.cancel_all();
+            self.stopping = Some(Instant::now());
+            self.msg("Quitting", "Stopping the running operations...".into());
             return;
         }
+        self.finish_quit(ctx);
+    }
+
+    /// Exits as soon as cancelled operations have stopped.
+    fn poll_stopping(&mut self, ctx: &egui::Context) {
+        let Some(t) = self.stopping else { return };
+        if !self.queue.running() || t.elapsed() > STOP_WAIT {
+            self.finish_quit(ctx);
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn finish_quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
         self.save_state();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -508,7 +583,7 @@ impl App {
                         .map(|(_, n)| n.clone())
                         .collect();
                     let t = self.tab();
-                    if t.path == w.dir {
+                    if t.loc.fs_dir() == Some(w.dir.as_path()) {
                         t.selected.clear();
                         t.reload(h, news.first().cloned());
                         if news.len() > 1 {
@@ -541,14 +616,15 @@ impl App {
             self.drives = drives;
         }
         let h = self.hidden();
-        if self.watcher.is_none() {
-            // no inotify: fall back to comparing directory mtimes
-            for p in &mut self.panels {
-                let t = p.tab();
-                let m = std::fs::metadata(&t.path).and_then(|m| m.modified()).ok();
-                if m != t.mtime && t.loading.is_none() {
-                    t.reload(h, None);
-                }
+        let inotify = self.watcher.is_some();
+        for p in &mut self.panels {
+            let t = p.tab();
+            // without inotify, and for places it cannot watch (not a folder on disk), compare mtimes
+            if inotify && t.loc.fs_dir().is_some() {
+                continue;
+            }
+            if t.loc.mtime() != t.mtime && t.loading.is_none() {
+                t.reload(h, None);
             }
         }
     }
@@ -567,15 +643,14 @@ impl App {
         let paths: Vec<PathBuf> = self
             .panels
             .iter()
-            .map(|p| p.tabs[p.active].path.clone())
+            .filter_map(|p| p.tabs[p.active].loc.fs_dir().map(Path::to_path_buf))
             .collect();
         if w.watched() != paths.iter().cloned().collect() {
             w.set_paths(&paths);
             // a tab that was not watched meanwhile (tab switch) may be stale
             for p in &mut self.panels {
                 let t = p.tab();
-                let m = std::fs::metadata(&t.path).and_then(|m| m.modified()).ok();
-                if m != t.mtime && t.loading.is_none() {
+                if t.loc.mtime() != t.mtime && t.loading.is_none() {
                     t.reload(h, None);
                 }
             }
@@ -592,7 +667,7 @@ impl App {
         let dirty = w.take_dirty();
         for p in &mut self.panels {
             for t in &mut p.tabs {
-                if dirty.contains(&t.path) {
+                if t.loc.fs_dir().is_some_and(|d| dirty.contains(d)) {
                     t.refresh(h);
                 }
             }
@@ -620,6 +695,10 @@ impl eframe::App for App {
             ctx.memory_mut(|m| m.stop_text_input());
         }
         self.poll_queue();
+        if !self.queue.active() {
+            self.quit_warned = false; // the next quit with new operations running asks again
+        }
+        self.poll_stopping(&ctx);
         self.poll_chmod();
         if self.modal.is_none() && !editing {
             self.handle_input(&ctx);
@@ -648,9 +727,15 @@ impl eframe::App for App {
                 }
             }
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.tray_online() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hide_window(&ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            if self.tray_online() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_window(&ctx);
+            } else if self.queue.active() || self.stopping.is_some() {
+                // without a tray the close button quits: same rules as F10, never cut a copy off mid-file
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.quit(&ctx);
+            }
         }
         let loading = self
             .panels
@@ -788,14 +873,16 @@ impl eframe::App for App {
             }
             if let Some((row, pos)) = e.context {
                 let t = self.panels[i].tab();
+                // the menu's commands work on a file on disk
                 self.ctx_menu = t
                     .entries
                     .get(row)
                     .filter(|x| !x.is_parent)
-                    .map(|x| CtxMenu {
+                    .and_then(|x| Some((t.loc.entry_path(x)?, x.is_dir)))
+                    .map(|(path, is_dir)| CtxMenu {
                         pos,
-                        path: x.path_in(&t.path),
-                        is_dir: x.is_dir,
+                        path,
+                        is_dir,
                         apps: None,
                         fresh: true,
                     });
@@ -816,8 +903,8 @@ impl eframe::App for App {
             }
             if e.goto_other {
                 self.active = i;
-                let p = self.panels[1 - i].tab().path.clone();
-                self.go(p, None);
+                let l = self.panels[1 - i].tab().loc.clone();
+                self.go_to(l, None);
             }
             if e.path_cancel {
                 self.path_edit = None;

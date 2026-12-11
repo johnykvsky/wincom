@@ -121,7 +121,9 @@ Set `"internal_viewer": false` in config.json to use the external `viewer` comma
   `Ctrl+Shift+Q` or **Queue...** opens the **Operations** window: pause/resume, cancel, **Start now**, move up/down, and **Hold queue**
   (queued operations wait while it is on). A conflict (file exists) is asked when the operation reaches it.
 - Before copying, wincom checks that the destination has enough free space (a move on the same filesystem needs none).
-  Copies keep modification times of files and folders. Quitting while operations run asks once before exiting.
+  Copies keep modification times of files and folders. Quitting while operations run asks once; quitting again
+  cancels them, waits until they have stopped (finished files are kept, the half-written one is removed) and then exits.
+  Without a tray the window's close button follows the same rules.
 
 ## System tray and quick search
 - **Tray** (`"tray": true`): a tray icon (StatusNotifierItem - KDE, Cinnamon, XFCE, GNOME with AppIndicator). The window's close

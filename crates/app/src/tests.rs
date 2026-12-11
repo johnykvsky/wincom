@@ -11,7 +11,7 @@ fn tmp(n: &str) -> PathBuf {
 }
 
 fn loaded(d: &Path) -> panel::Tab {
-    let mut t = panel::Tab::new(d.to_path_buf(), true, Sort::default());
+    let mut t = panel::Tab::new(d.to_path_buf().into(), true, Sort::default());
     while t.loading.is_some() {
         t.poll_load(true);
     }

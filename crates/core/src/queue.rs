@@ -217,6 +217,21 @@ impl Queue {
         }
     }
 
+    /// Drops every queued job and tells every running one to stop (each removes its half-written file).
+    pub fn cancel_all(&mut self) {
+        self.jobs.retain(|j| j.state != JobState::Queued);
+        for j in &self.jobs {
+            if let (JobState::Running, Some(p)) = (j.state, &j.progress) {
+                p.cancel.store(true, Relaxed);
+            }
+        }
+    }
+
+    /// Is a job still working (it may be finishing after a cancel)?
+    pub fn running(&self) -> bool {
+        self.jobs.iter().any(|j| j.state == JobState::Running)
+    }
+
     pub fn toggle_pause(&mut self, id: u64) {
         if let Some(p) = self
             .jobs
@@ -331,6 +346,34 @@ mod tests {
         assert!(!q.get(bad).unwrap().errors.is_empty());
         q.clear_failed();
         assert!(q.jobs.is_empty());
+        // cancel_all: queued jobs vanish, running ones stop and leave no partial file behind
+        fs::write(d.join("big"), "").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(d.join("big"))
+            .unwrap()
+            .set_len(512 << 20)
+            .unwrap();
+        fs::create_dir_all(d.join("out")).unwrap();
+        let held = q.hold;
+        q.hold = true;
+        q.add(OpKind::Copy, vec![d.join("big")], Some(d.join("out")), true);
+        q.add(
+            OpKind::Copy,
+            vec![d.join("big")],
+            Some(d.join("out")),
+            false,
+        );
+        q.cancel_all();
+        assert_eq!(q.jobs.len(), 1, "the queued job is dropped");
+        pump(&mut q, |q| !q.running());
+        assert_eq!(
+            fs::read_dir(d.join("out")).unwrap().count(),
+            0,
+            "nothing half-written is left"
+        );
+        q.jobs.clear();
+        q.hold = held;
         // pause / resume
         fs::write(d.join("f"), "x").unwrap();
         q.hold = true;

@@ -107,12 +107,12 @@ impl App {
             parts.push(p);
         }
         let mut c = std::process::Command::new(&parts[0]);
-        c.args(&parts[1..]).current_dir(self.cwd());
+        c.args(&parts[1..]).current_dir(self.host_dir());
         spawn_detached(c)
     }
 
     pub(super) fn open_terminal(&mut self) {
-        let cwd = self.cwd();
+        let cwd = self.host_dir();
         match terminal_open_argv(&self.cfg, &cwd) {
             Some(argv) => {
                 if let Err(e) = spawn_argv(&argv, &cwd) {
@@ -125,7 +125,7 @@ impl App {
 
     pub(super) fn launch_app(&mut self, app: &wincom_core::openwith::App, path: &Path) {
         let mut argv = wincom_core::openwith::command(app, path);
-        let cwd = self.cwd();
+        let cwd = self.host_dir();
         if app.terminal {
             let line = argv
                 .iter()

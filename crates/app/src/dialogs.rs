@@ -181,22 +181,23 @@ impl App {
     }
 
     pub(super) fn finish_input(&mut self, kind: InputKind, text: String, queued: bool) {
-        let cwd = self.cwd();
         let h = self.hidden();
         if text.trim().is_empty() {
             return;
         }
+        // a typed relative target is relative to the other panel
+        let other = self.other_tab().loc.host_dir().to_path_buf();
         match kind {
             InputKind::Copy(src) => {
-                let d = expand(&text, &self.other_tab().path.clone());
+                let d = expand(&text, &other);
                 self.start_op(OpKind::Copy, src, Some(d), !queued);
             }
             InputKind::Move(src) => {
-                let d = expand(&text, &self.other_tab().path.clone());
+                let d = expand(&text, &other);
                 self.start_op(OpKind::Move, src, Some(d), !queued);
             }
             InputKind::Link(target, hard) => {
-                let mut link = expand(&text, &self.other_tab().path.clone());
+                let mut link = expand(&text, &other);
                 if link.is_dir() {
                     if let Some(n) = target.file_name() {
                         link = link.join(n);
@@ -214,6 +215,7 @@ impl App {
                 self.apply_mask(sel, &text);
             }
             InputKind::MkDir => {
+                let Some(cwd) = self.fs_cwd() else { return };
                 let p = cwd.join(text.trim());
                 if wincom_core::fsx::exists(&p) {
                     return self.msg("Error", format!("{} already exists", p.display()));
@@ -227,6 +229,7 @@ impl App {
                 }
             }
             InputKind::Rename(from, original) => {
+                let Some(cwd) = self.fs_cwd() else { return };
                 let Some(to) = rename_target(&text, &original, &cwd) else {
                     return;
                 };

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use wincom_core::config::PanelView;
 use wincom_core::drives::{self, Drive};
 use wincom_core::entry::{self, Entry, Sort, SortKey};
+use wincom_core::location::Location;
 use wincom_core::sizes::{self, SizeJob};
 
 /// The marked names. Remembers that it was touched, so that totals are only recomputed then.
@@ -50,7 +51,7 @@ pub struct Totals {
 }
 
 pub struct Tab {
-    pub path: PathBuf,
+    pub loc: Location,
     pub entries: Vec<Entry>,
     pub cursor: usize,
     pub selected: Selection,
@@ -76,16 +77,16 @@ pub struct Tab {
 pub const QUICK_LOAD: Duration = Duration::from_millis(30);
 
 pub struct Loaded {
-    path: PathBuf,
+    loc: Location,
     res: Result<Vec<Entry>, String>,
     mtime: Option<SystemTime>,
     space: Option<(u64, u64)>,
 }
 
 impl Tab {
-    pub fn new(path: PathBuf, show_hidden: bool, sort: Sort) -> Tab {
+    pub fn new(loc: Location, show_hidden: bool, sort: Sort) -> Tab {
         let mut t = Tab {
-            path,
+            loc,
             entries: vec![],
             cursor: 0,
             selected: Selection::default(),
@@ -110,20 +111,28 @@ impl Tab {
     }
 
     /// What an operation works on: the selected entries, or else the one under the cursor (never `..`),
-    /// as exact on-disk paths.
+    /// as exact on-disk paths. Entries without a path of their own are left out.
     pub fn sources(&self) -> Vec<PathBuf> {
         if self.selected.is_empty() {
             self.current()
                 .filter(|e| !e.is_parent)
-                .map(|e| vec![e.path_in(&self.path)])
+                .and_then(|e| self.loc.entry_path(e))
+                .map(|p| vec![p])
                 .unwrap_or_default()
         } else {
             self.entries
                 .iter()
                 .filter(|e| !e.is_parent && self.selected.contains(&e.name))
-                .map(|e| e.path_in(&self.path))
+                .filter_map(|e| self.loc.entry_path(e))
                 .collect()
         }
+    }
+
+    /// On-disk path of the entry under the cursor (not `..`).
+    pub fn current_path(&self) -> Option<PathBuf> {
+        self.current()
+            .filter(|e| !e.is_parent)
+            .and_then(|e| self.loc.entry_path(e))
     }
 
     /// The entries a multi-rename works on (selection, or the cursor entry), with their exact on-disk names.
@@ -163,18 +172,19 @@ impl Tab {
         self.stale = false;
         let keep = keep.or_else(|| self.current().map(|e| e.name.clone()));
         let (tx, rx) = std::sync::mpsc::channel();
-        let (path, sort) = (self.path.clone(), self.sort);
+        let (loc, sort) = (self.loc.clone(), self.sort);
         std::thread::spawn(move || {
-            let res = entry::read_dir(&path, show_hidden)
+            let res = loc
+                .list(show_hidden)
                 .map(|mut v| {
                     entry::sort_entries(&mut v, sort);
                     v
                 })
                 .map_err(|e| e.to_string());
-            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-            let space = entry::disk_space(&path);
+            let mtime = loc.mtime();
+            let space = loc.space();
             let _ = tx.send(Loaded {
-                path,
+                loc,
                 res,
                 mtime,
                 space,
@@ -225,7 +235,7 @@ impl Tab {
     }
 
     fn apply(&mut self, l: Loaded, keep: Option<String>) {
-        if l.path != self.path {
+        if l.loc != self.loc {
             return;
         }
         match l.res {
@@ -238,7 +248,7 @@ impl Tab {
                 self.error = Some(e);
             }
         }
-        if self.path.parent().is_some() {
+        if self.loc.parent().is_some() {
             self.entries.insert(0, Entry::parent_entry());
         }
         self.totals = None;
@@ -259,17 +269,17 @@ impl Tab {
         self.want_scroll = true;
     }
 
-    pub fn navigate(&mut self, path: PathBuf, select: Option<String>, show_hidden: bool) {
+    pub fn navigate(&mut self, loc: Location, select: Option<String>, show_hidden: bool) {
         for j in self.size_jobs.values() {
             j.cancel.store(true, Relaxed);
         }
         self.size_jobs.clear();
-        self.path = path;
+        self.loc = loc;
         self.selected.clear();
         self.cursor = 0;
         self.entries.clear();
         self.totals = None;
-        if self.path.parent().is_some() {
+        if self.loc.parent().is_some() {
             self.entries.insert(0, Entry::parent_entry());
         }
         self.error = None;
@@ -287,11 +297,14 @@ impl Tab {
 
     /// Starts (or restarts) the background size calculation of the folder at index `i`.
     pub fn start_size(&mut self, i: usize) {
-        if let Some(e) = self.entries.get(i).filter(|e| e.is_dir && !e.is_parent) {
+        let Some(e) = self.entries.get(i).filter(|e| e.is_dir && !e.is_parent) else {
+            return;
+        };
+        if let Some(p) = self.loc.entry_path(e) {
             if let Some(old) = self.size_jobs.get(&e.name) {
                 old.cancel.store(true, Relaxed);
             }
-            let job = sizes::spawn(vec![e.path_in(&self.path)]);
+            let job = sizes::spawn(vec![p]);
             self.size_jobs.insert(e.name.clone(), job);
             self.totals = None;
         }
@@ -345,10 +358,7 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
-        self.path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".into())
+        self.loc.title()
     }
 }
 
@@ -560,13 +570,13 @@ pub fn draw(
                 row_h,
                 width: ui.available_width(),
             };
-            let tab_path = panel.tabs[panel.active].path.clone();
-            drive_bar(ui, &c, drives, &tab_path, &mut ev);
+            let loc = panel.tabs[panel.active].loc.clone();
+            drive_bar(ui, &c, drives, loc.host_dir(), &mut ev);
             space_bar(ui, &c, panel.tabs[panel.active].space, &mut ev);
             if panel.tabs.len() > 1 {
                 tab_bar(ui, &c, panel, &mut ev);
             }
-            path_bar(ui, &c, &tab_path, path_edit, &mut ev);
+            path_bar(ui, &c, &loc.display(), path_edit, &mut ev);
             let cols = columns(ui, &c, &panel.view);
             let tab = &mut panel.tabs[panel.active];
             header(ui, &c, &cols, &mut panel.view, tab.sort, &mut ev);
@@ -728,7 +738,7 @@ fn tab_bar(ui: &mut egui::Ui, c: &DrawCtx, panel: &Panel, ev: &mut PanelEvent) {
 fn path_bar(
     ui: &mut egui::Ui,
     c: &DrawCtx,
-    path: &Path,
+    path: &str,
     path_edit: Option<&mut (String, bool)>,
     ev: &mut PanelEvent,
 ) {
@@ -744,7 +754,7 @@ fn path_bar(
         ui.painter_at(rect).text(
             rect.left_center() + Vec2::new(10.0, 0.0),
             Align2::LEFT_CENTER,
-            path.display().to_string(),
+            path,
             c.font.clone(),
             fg,
         );
@@ -966,6 +976,7 @@ fn row_cells(tab: &Tab, e: &Entry, full: bool) -> [(String, bool); 5] {
             if j.done.load(Relaxed) { "" } else { "…" }
         ),
         (true, None) => "<DIR>".to_string(),
+        _ if e.unknown => "?".to_string(),
         _ => fmt_size(e.size, full),
     };
     let date = if e.is_parent {
@@ -1188,7 +1199,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("wincom_totals_{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("a"), "12345").unwrap();
-        let mut t = Tab::new(d.clone(), false, Sort::default());
+        let mut t = Tab::new(d.clone().into(), false, Sort::default());
         while t.loading.is_some() {
             t.poll_load(false);
         }
@@ -1217,7 +1228,7 @@ mod tests {
     fn changes_during_a_load_do_not_restart_it() {
         let d = std::env::temp_dir().join(format!("wincom_panel_{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let mut t = Tab::new(d.clone(), false, Sort::default());
+        let mut t = Tab::new(d.clone().into(), false, Sort::default());
         while t.loading.is_some() {
             t.poll_load(false);
         }
@@ -1229,7 +1240,7 @@ mod tests {
         t.refresh(false);
         // the running load still gets through (it was started before the file appeared) ...
         tx.send(Loaded {
-            path: d.clone(),
+            loc: d.clone().into(),
             res: Ok(vec![]),
             mtime: None,
             space: None,

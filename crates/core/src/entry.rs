@@ -23,6 +23,9 @@ pub struct Entry {
     pub size: u64,
     pub mtime: Option<SystemTime>,
     pub mode: u32,
+    /// Listed but its details could not be read (e.g. a folder with read but no search permission):
+    /// size, date and permissions are unknown.
+    pub unknown: bool,
 }
 
 impl Entry {
@@ -60,6 +63,7 @@ impl Entry {
             size: 0,
             mtime: None,
             mode: 0,
+            unknown: false,
         }
     }
     /// `drwxr-xr-x` style attribute string.
@@ -76,6 +80,10 @@ impl Entry {
         } else {
             '-'
         });
+        if self.unknown {
+            s.push_str("?????????");
+            return s;
+        }
         for (i, c) in "rwxrwxrwx".chars().enumerate() {
             s.push(if m & (1 << (8 - i)) != 0 { c } else { '-' });
         }
@@ -83,13 +91,8 @@ impl Entry {
     }
 }
 
-fn make_entry(
-    name: String,
-    raw: OsString,
-    md: &std::fs::Metadata,
-    is_link: bool,
-    is_dir: bool,
-) -> Entry {
+/// An entry with only its name and kind known.
+fn bare_entry(name: String, raw: OsString, is_link: bool, is_dir: bool) -> Entry {
     let ext_start = match name.rfind('.') {
         Some(i) if i > 0 && !is_dir => i + 1,
         _ => name.len(),
@@ -102,9 +105,26 @@ fn make_entry(
         is_dir,
         is_link,
         is_parent: false,
+        size: 0,
+        mtime: None,
+        mode: 0,
+        unknown: true,
+    }
+}
+
+fn make_entry(
+    name: String,
+    raw: OsString,
+    md: &std::fs::Metadata,
+    is_link: bool,
+    is_dir: bool,
+) -> Entry {
+    Entry {
         size: md.len(),
         mtime: md.modified().ok(),
         mode: md.permissions().mode(),
+        unknown: false,
+        ..bare_entry(name, raw, is_link, is_dir)
     }
 }
 
@@ -119,7 +139,21 @@ pub fn read_dir(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        let Ok(md) = de.metadata() else { continue };
+        if raw.to_str().is_none() {
+            lossy.push(out.len());
+        }
+        let md = match de.metadata() {
+            Ok(md) => md,
+            Err(_) => {
+                // still listed (it exists, and can be renamed or deleted), just without details;
+                // the kind comes from the directory entry itself where the filesystem records it
+                let ft = de.file_type().ok();
+                let is_link = ft.is_some_and(|t| t.is_symlink());
+                let is_dir = ft.is_some_and(|t| t.is_dir());
+                out.push(bare_entry(name, raw, is_link, is_dir));
+                continue;
+            }
+        };
         let is_link = md.file_type().is_symlink();
         let (md, is_dir) = if is_link {
             match std::fs::metadata(de.path()) {
@@ -133,9 +167,6 @@ pub fn read_dir(path: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             let d = md.is_dir();
             (md, d)
         };
-        if raw.to_str().is_none() {
-            lossy.push(out.len());
-        }
         out.push(make_entry(name, raw, &md, is_link, is_dir));
     }
     // Two different byte names can look the same once made displayable ("f\xff" and "f\u{FFFD}").
@@ -294,6 +325,31 @@ pub fn format_size_full(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder with read but no search permission can be listed, but its entries cannot be stat'ed:
+    /// they must still show up (with unknown details), not vanish.
+    #[test]
+    fn entries_that_cannot_be_stated_are_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root can stat anything
+        }
+        let d = std::env::temp_dir().join(format!("wincom_e_nox_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let v = read_dir(&d, true);
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let v = v.unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(v.len(), 2);
+        let a = v.iter().find(|e| e.name == "a.txt").unwrap();
+        assert!(a.unknown && !a.is_dir && a.ext() == "txt");
+        assert_eq!(a.attr_string(), "-?????????");
+        let sub = v.iter().find(|e| e.name == "sub").unwrap();
+        assert!(sub.unknown && sub.is_dir);
+    }
     /// Regression: "f\xff" and "f\u{FFFD}" used to be one entry name, so deleting one removed the other.
     #[test]
     fn non_utf8_names_stay_distinct() {

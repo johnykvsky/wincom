@@ -31,10 +31,8 @@ impl App {
             Action::End => self.tab().set_cursor(isize::MAX / 2),
             Action::Open => self.open_current(),
             Action::Parent => {
-                let t = self.tab();
-                if let Some(parent) = t.path.parent().map(Path::to_path_buf) {
-                    let name = t.path.file_name().map(|n| n.to_string_lossy().into_owned());
-                    self.go(parent, name);
+                if let Some((parent, name)) = self.tab().loc.parent() {
+                    self.go_to(parent, Some(name));
                 }
             }
             Action::Root => self.go("/".into(), None),
@@ -93,8 +91,8 @@ impl App {
             }
             Action::SwapPanels => self.panels.swap(0, 1),
             Action::TargetEqualsSource => {
-                let p = self.cwd();
-                self.other_tab().navigate(p, None, h)
+                let l = self.loc();
+                self.other_tab().navigate(l, None, h)
             }
             Action::Refresh => self.reload_all(),
             Action::ToggleAutostart => {
@@ -122,9 +120,9 @@ impl App {
                 self.reload_all()
             }
             Action::NewTab => {
-                let p = self.cwd();
+                let l = self.loc();
                 let pn = &mut self.panels[self.active];
-                pn.tabs.push(Tab::new(p, h, pn.sort()));
+                pn.tabs.push(Tab::new(l, h, pn.sort()));
                 pn.active = pn.tabs.len() - 1
             }
             Action::CloseTab => {
@@ -184,7 +182,8 @@ impl App {
                 let paths = if self.tab().current().is_some_and(|e| e.is_parent)
                     && self.tab().selected.is_empty()
                 {
-                    vec![self.cwd()]
+                    let Some(c) = self.fs_cwd() else { return };
+                    vec![c]
                 } else {
                     self.sources()
                 };
@@ -193,18 +192,18 @@ impl App {
                 }
             }
             Action::Search => {
-                let (c, h) = (self.cwd(), self.hidden());
+                let Some(c) = self.fs_cwd() else { return };
                 self.search = Some(search::SearchWin::new(&c, h));
             }
             Action::MultiRename => {
-                let dir = self.cwd();
+                let Some(dir) = self.fs_cwd() else { return };
                 let items = self.tab().rename_items();
                 if !items.is_empty() {
                     self.rename = Some(multiren::RenameWin::new(dir, items));
                 }
             }
             Action::EditPath => {
-                let t = self.cwd().display().to_string();
+                let t = self.loc().display();
                 self.path_edit = Some((self.active, (t, true)));
             }
             Action::Hotlist => self.modal = Some(Modal::Hotlist),
@@ -236,23 +235,32 @@ impl App {
                 } else {
                     self.cfg.editor.clone()
                 };
-                let cwd = self.cwd();
-                if let Some(e) = self.tab().current().filter(|e| !e.is_dir).cloned() {
-                    if a == Action::View && self.cfg.internal_viewer {
-                        self.open_viewer(e.path_in(&cwd));
-                        return;
-                    }
-                    if let Err(err) = self.run_tool(&tool, &e.path_in(&cwd)) {
-                        self.msg("Error", err.to_string());
-                    }
+                if self.tab().current().is_none_or(|e| e.is_dir) {
+                    return;
+                }
+                let Some(path) = self.tab().current_path() else {
+                    return self.not_here();
+                };
+                if a == Action::View && self.cfg.internal_viewer {
+                    self.open_viewer(path);
+                    return;
+                }
+                if let Err(err) = self.run_tool(&tool, &path) {
+                    self.msg("Error", err.to_string());
                 }
             }
             Action::Copy | Action::Move => {
+                if self.fs_cwd().is_none() {
+                    return;
+                }
                 let src = self.sources();
                 if src.is_empty() {
                     return;
                 }
-                let dest = self.other_tab().path.display().to_string() + "/";
+                let Some(dest) = self.other_fs_dir() else {
+                    return;
+                };
+                let dest = dest.display().to_string() + "/";
                 let (verb, kind) = if a == Action::Copy {
                     ("Copy", InputKind::Copy(src.clone()))
                 } else {
@@ -273,6 +281,12 @@ impl App {
             }
             Action::Symlink | Action::Hardlink => {
                 if let Some(e) = self.tab().current().filter(|e| !e.is_parent).cloned() {
+                    let Some(target) = self.fs_cwd().map(|c| e.path_in(&c)) else {
+                        return;
+                    };
+                    let Some(other) = self.other_fs_dir() else {
+                        return;
+                    };
                     let hard = a == Action::Hardlink;
                     if hard && e.is_dir {
                         return self.msg(
@@ -280,8 +294,7 @@ impl App {
                             "Hard links to folders are not possible.".into(),
                         );
                     }
-                    let target = e.path_in(&self.cwd());
-                    let dest = self.other_tab().path.join(&e.raw);
+                    let dest = other.join(&e.raw);
                     let what = if hard { "hard link" } else { "symbolic link" };
                     self.modal = Some(Modal::Input {
                         title: format!("Create {what}"),
@@ -293,6 +306,7 @@ impl App {
                 }
             }
             Action::Checksum => {
+                let Some(dir) = self.fs_cwd() else { return };
                 let cur = self.tab().current().cloned();
                 // on a checksum file: verify it (unless other files are selected)
                 let only_cursor = {
@@ -303,18 +317,21 @@ impl App {
                 };
                 if let (true, Some(e)) = (only_cursor, cur.as_ref()) {
                     if !e.is_dir && !e.is_parent && checksum::ChecksumWin::is_sum_file(&e.name) {
-                        let p = e.path_in(&self.cwd());
+                        let p = e.path_in(&dir);
                         self.checksum = Some(checksum::ChecksumWin::verify(p));
                         return;
                     }
                 }
-                let (dir, srcs) = (self.cwd(), self.sources());
+                let srcs = self.sources();
                 match checksum::ChecksumWin::create(dir, srcs) {
                     Some(w) => self.checksum = Some(w),
                     None => self.msg("Checksums", "Select some files first.".into()),
                 }
             }
             Action::MkDir => {
+                if self.fs_cwd().is_none() {
+                    return;
+                }
                 self.modal = Some(Modal::Input {
                     title: "Create directory".into(),
                     label: "New directory name:".into(),
@@ -328,7 +345,9 @@ impl App {
             }
             Action::Rename => {
                 if let Some(e) = self.tab().current().filter(|e| !e.is_parent).cloned() {
-                    let p = e.path_in(&self.cwd());
+                    let Some(p) = self.fs_cwd().map(|c| e.path_in(&c)) else {
+                        return;
+                    };
                     let text = e.raw.to_string_lossy().into_owned();
                     self.modal = Some(Modal::Input {
                         title: "Rename".into(),
@@ -340,6 +359,9 @@ impl App {
                 }
             }
             Action::Delete | Action::DeletePermanent => {
+                if self.fs_cwd().is_none() {
+                    return;
+                }
                 let src = self.sources();
                 if src.is_empty() {
                     return;
@@ -375,13 +397,18 @@ impl App {
         let Some(e) = self.tab().current().cloned() else {
             return;
         };
-        let path = e.path_in(&self.cwd());
         if e.is_parent {
             self.action(Action::Parent);
         } else if e.is_dir {
-            self.go(path, None);
-        } else if let Err(err) = self.run_tool("xdg-open", &path) {
-            self.msg("Error", err.to_string());
+            let child = self.tab().loc.child(&e);
+            self.go_to(child, None);
+        } else {
+            let Some(path) = self.tab().current_path() else {
+                return self.not_here();
+            };
+            if let Err(err) = self.run_tool("xdg-open", &path) {
+                self.msg("Error", err.to_string());
+            }
         }
     }
 
