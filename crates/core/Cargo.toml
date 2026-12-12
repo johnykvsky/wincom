@@ -1,6 +1,6 @@
 [package]
 name = "wincom-core"
-version = "0.0.4"
+version = "0.0.6"
 edition = "2021"
 
 [dependencies]
@@ -15,3 +15,15 @@ md-5 = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"
 encoding_rs = "0.8"
+# archives (pure Rust: no C toolchain or system libraries needed)
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2", "deflate64", "bzip2", "lzma", "xz", "ppmd", "aes-crypto"] }
+tar = { version = "0.4", default-features = false }
+flate2 = "1.1"
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+ruzstd = "0.9"
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "ppmd", "util", "aes256", "compress"] }
+
+[dev-dependencies]
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "util", "aes256"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }

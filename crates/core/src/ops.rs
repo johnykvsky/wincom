@@ -22,6 +22,10 @@ pub enum OpKind {
     Move,
     Trash,
     DeletePermanent,
+    /// entries of an archive into a folder (see [`crate::archive::extract`])
+    Extract,
+    /// files and folders into a new archive (see [`crate::archive::pack`])
+    Pack,
 }
 
 /// What to do when a target file already exists.
@@ -70,10 +74,32 @@ pub struct Conflict {
     pub problem: Option<String>,
 }
 
-enum Resolved {
+pub(crate) enum Resolved {
     Overwrite,
     Skip,
     To(PathBuf),
+}
+
+/// What is about to be written somewhere, as far as conflict questions need to know: a file on disk being
+/// copied or moved, or an entry being extracted from an archive.
+pub(crate) struct Origin<'a> {
+    /// shown to the user
+    pub path: &'a Path,
+    pub size: u64,
+    pub mtime: Option<SystemTime>,
+    /// `path` is a real file, so it may be the very file at the destination (hard link, bind mount)
+    pub on_disk: bool,
+}
+
+impl<'a> Origin<'a> {
+    pub fn of(path: &'a Path, md: &fs::Metadata) -> Origin<'a> {
+        Origin {
+            path,
+            size: md.len(),
+            mtime: md.modified().ok(),
+            on_disk: true,
+        }
+    }
 }
 
 pub struct Progress {
@@ -122,19 +148,19 @@ impl Progress {
             cv: Condvar::new(),
         }
     }
-    fn err(&self, msg: String) {
+    pub(crate) fn err(&self, msg: String) {
         self.errors.lock().unwrap().push(msg);
     }
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
     }
     /// Blocks while paused (returns early when cancelled).
-    fn pause_point(&self) {
+    pub(crate) fn pause_point(&self) {
         while self.paused.load(Relaxed) && !self.cancelled() {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    fn set_current(&self, p: &Path) {
+    pub(crate) fn set_current(&self, p: &Path) {
         *self.current.lock().unwrap() = p.display().to_string();
     }
     pub fn fraction(&self) -> f32 {
@@ -184,16 +210,13 @@ impl Progress {
         }
     }
 
-    fn conflict_for(src: &Path, dst: &Path, is_dir: bool) -> Conflict {
-        let (sm, dm) = (
-            fs::symlink_metadata(src).ok(),
-            fs::symlink_metadata(dst).ok(),
-        );
+    fn conflict_for(o: &Origin, dst: &Path, is_dir: bool) -> Conflict {
+        let dm = fs::symlink_metadata(dst).ok();
         Conflict {
-            src: src.to_path_buf(),
+            src: o.path.to_path_buf(),
             dst: dst.to_path_buf(),
-            src_size: sm.as_ref().map(|m| m.len()).unwrap_or(0),
-            src_mtime: sm.as_ref().and_then(|m| m.modified().ok()),
+            src_size: o.size,
+            src_mtime: o.mtime,
             dst_size: dm.as_ref().map(|m| m.len()).unwrap_or(0),
             dst_mtime: dm.as_ref().and_then(|m| m.modified().ok()),
             suggested: unique_name(dst)
@@ -206,9 +229,9 @@ impl Progress {
     }
 
     /// Decides what to do about an existing file `dst` (blocks while waiting for the user when the policy is `Ask`).
-    fn ask(&self, src: &Path, dst: &Path) -> Resolved {
+    fn ask(&self, o: &Origin, dst: &Path) -> Resolved {
         let newer = || match (
-            fs::symlink_metadata(src).and_then(|m| m.modified()).ok(),
+            o.mtime,
             fs::symlink_metadata(dst).and_then(|m| m.modified()).ok(),
         ) {
             (Some(a), Some(b)) => a > b,
@@ -221,7 +244,7 @@ impl Progress {
             Policy::Newer => Decision::Newer,
             Policy::Rename => return Resolved::To(unique_name(dst)),
             Policy::Ask => {
-                let Some((d, all)) = self.question(Self::conflict_for(src, dst, false)) else {
+                let Some((d, all)) = self.question(Self::conflict_for(o, dst, false)) else {
                     return Resolved::Skip;
                 };
                 if all {
@@ -245,14 +268,14 @@ impl Progress {
     }
 
     /// Decides what to do about an existing folder `dst`: `Overwrite` = merge into it.
-    fn ask_dir(&self, src: &Path, dst: &Path) -> Resolved {
+    pub(crate) fn ask_dir(&self, o: &Origin, dst: &Path) -> Resolved {
         let policy = *self.dir_policy.lock().unwrap(); // not held while asking: "all" sets it
         let d = match policy {
             DirPolicy::Merge => return Resolved::Overwrite,
             DirPolicy::Skip => return Resolved::Skip,
             DirPolicy::Rename => return Resolved::To(unique_name(dst)),
             DirPolicy::Ask => {
-                let Some((d, all)) = self.question(Self::conflict_for(src, dst, true)) else {
+                let Some((d, all)) = self.question(Self::conflict_for(o, dst, true)) else {
                     return Resolved::Skip;
                 };
                 if all {
@@ -315,9 +338,17 @@ pub fn spawn_with(
     sources: Vec<PathBuf>,
     dest: Option<PathBuf>,
 ) -> Arc<Progress> {
+    start_worker(p, move |p| run(kind, &sources, dest.as_deref(), p))
+}
+
+/// Runs `work` on an operation thread; `p` is marked finished when it returns.
+pub(crate) fn start_worker(
+    p: Arc<Progress>,
+    work: impl FnOnce(&Progress) + Send + 'static,
+) -> Arc<Progress> {
     let p2 = p.clone();
     let worker = move || {
-        run(kind, &sources, dest.as_deref(), &p2);
+        work(&p2);
         p2.finished.store(true, Relaxed);
     };
     // folder trees are walked recursively: a roomy stack makes even PATH_MAX-deep trees safe
@@ -357,7 +388,7 @@ fn same_file(src: &Path, dst: &Path) -> bool {
 const PART_PREFIX: &str = ".wincom_part_";
 
 /// A new name next to `dst` for data that is still being written.
-fn part_path(dst: &Path) -> PathBuf {
+pub(crate) fn part_path(dst: &Path) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     dst.with_file_name(format!(
         "{PART_PREFIX}{}_{}",
@@ -483,6 +514,9 @@ fn run(kind: OpKind, sources: &[PathBuf], dest: Option<&Path>, p: &Progress) {
                 }
                 p.items_done.fetch_add(1, Relaxed);
             }
+        }
+        OpKind::Extract | OpKind::Pack => {
+            p.err("this operation needs its archive settings (internal error)".into())
         }
         OpKind::Trash | OpKind::DeletePermanent => {
             let mounts = if kind == OpKind::DeletePermanent {
@@ -740,7 +774,7 @@ fn copy_dir(
                     ));
                     return;
                 }
-                match p.ask_dir(src, &dst) {
+                match p.ask_dir(&Origin::of(src, md), &dst) {
                     Resolved::Overwrite => break false,
                     Resolved::Skip => {
                         p.skipped.fetch_add(1, Relaxed);
@@ -833,13 +867,14 @@ fn copy_entry(src: &Path, dst: &Path, md: &fs::Metadata, remove_src: bool, p: &P
         }
     }
     let mut replace = false;
-    if fsx::exists(&dst) && !resolve_existing(src, &mut dst, &mut replace, md, p) {
+    let origin = Origin::of(src, md);
+    if fsx::exists(&dst) && !resolve_existing(&origin, &mut dst, &mut replace, p) {
         return;
     }
     p.set_current(src);
     // a move within one filesystem renames the file itself (after a conflict was resolved)
     if remove_src {
-        match place(src, &mut dst, &mut replace, src, md, p) {
+        match place(src, &mut dst, &mut replace, &origin, p) {
             Ok(true) => {
                 p.bytes_done.fetch_add(md.len(), Relaxed);
                 return;
@@ -857,7 +892,7 @@ fn copy_entry(src: &Path, dst: &Path, md: &fs::Metadata, remove_src: bool, p: &P
         // durable before a source is deleted or an old file is dropped
         copy_file(src, &part, md, p, remove_src || replace, remove_src)
     };
-    let placed = r.and_then(|()| place(&part, &mut dst, &mut replace, src, md, p));
+    let placed = r.and_then(|()| place(&part, &mut dst, &mut replace, &origin, p));
     match placed {
         Ok(true) => {}
         Ok(false) => {
@@ -886,12 +921,11 @@ fn copy_entry(src: &Path, dst: &Path, md: &fs::Metadata, remove_src: bool, p: &P
 
 /// Renames `staged` to `dst`: replacing only when `replace`, otherwise asking again when something appeared
 /// at `dst` meanwhile. `Ok(false)` = the user chose to skip.
-fn place(
+pub(crate) fn place(
     staged: &Path,
     dst: &mut PathBuf,
     replace: &mut bool,
-    src: &Path,
-    md: &fs::Metadata,
+    o: &Origin,
     p: &Progress,
 ) -> io::Result<bool> {
     loop {
@@ -903,7 +937,7 @@ fn place(
         match r {
             Ok(()) => return Ok(true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if !resolve_existing(src, dst, replace, md, p) {
+                if !resolve_existing(o, dst, replace, p) {
                     return Ok(false);
                 }
             }
@@ -913,11 +947,10 @@ fn place(
 }
 
 /// `dst` exists: asks / applies the policy. Updates `dst` (rename) and `replace`. False = do not write.
-fn resolve_existing(
-    src: &Path,
+pub(crate) fn resolve_existing(
+    o: &Origin,
     dst: &mut PathBuf,
     replace: &mut bool,
-    md: &fs::Metadata,
     p: &Progress,
 ) -> bool {
     loop {
@@ -934,17 +967,17 @@ fn resolve_existing(
             ));
             return false;
         }
-        if same_file(src, dst) {
+        if o.on_disk && same_file(o.path, dst) {
             p.err(format!(
                 "{}: source and destination are the same file",
-                src.display()
+                o.path.display()
             ));
             return false;
         }
-        match p.ask(src, dst) {
+        match p.ask(o, dst) {
             Resolved::Skip => {
                 p.skipped.fetch_add(1, Relaxed);
-                p.bytes_done.fetch_add(md.len(), Relaxed);
+                p.bytes_done.fetch_add(o.size, Relaxed);
                 return false;
             }
             Resolved::Overwrite => {

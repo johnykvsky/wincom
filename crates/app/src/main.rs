@@ -1,4 +1,5 @@
 mod actions;
+mod archive_ui;
 mod checksum;
 mod cli;
 mod dialogs;
@@ -15,9 +16,11 @@ mod search;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod toolbar;
 mod tray;
 mod viewer;
 
+use archive_ui::OpenHow;
 use dialogs::{InputKind, Modal};
 use eframe::egui::{self, Align2, Event, Key};
 use keys::{Action, Keymap};
@@ -69,6 +72,10 @@ struct App {
     conflict_name: String,
     tray: Option<tray::Tray>,
     watcher: Option<wincom_core::watch::Watcher>,
+    /// files inside archives being copied out to be viewed / edited / opened, and the copies made so far
+    arc_open: archive_ui::Opens,
+    /// format and level of the last "Create archive" (this run)
+    pack_last: (wincom_core::archive::pack::PackFormat, u32),
     ipc_rx: Option<std::sync::mpsc::Receiver<ipc::Msg>>,
     /// cached status-bar text: (path, mtime, size, text)
     info: Option<(PathBuf, Option<std::time::SystemTime>, u64, String)>,
@@ -87,6 +94,17 @@ struct App {
 /// How long a quit waits for cancelled operations to stop (e.g. a slow drive finishing a write) before
 /// exiting anyway; anything left half-written is cleaned up by the next copy into that folder.
 const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// A saved tab: its folder, or the folder inside an archive; when the archive is gone, the folder that held it.
+fn restore(p: &Path) -> Option<Location> {
+    Location::from_path(p).or_else(|| {
+        let existing = p.ancestors().find(|a| a.exists())?;
+        if !existing.is_file() {
+            return None; // a folder that is gone: the tab is dropped, as before
+        }
+        Some(Location::Dir(existing.parent()?.to_path_buf()))
+    })
+}
 
 fn expand(s: &str, base: &Path) -> PathBuf {
     expand_exact(s.trim(), base)
@@ -110,11 +128,14 @@ fn expand_exact(s: &str, base: &Path) -> PathBuf {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, reqs: Vec<cli::Req>, hidden: bool) -> App {
+        // temporary copies left by a wincom that did not exit normally
+        std::thread::spawn(wincom_core::archive::temp::clean_stale);
         let (cfg, w0) = Config::load();
         let mut warn: Vec<String> = w0.into_iter().collect();
         let (theme, tw) = Theme::load(&cfg.theme);
         warn.extend(tw);
         let (keymap, kw) = Keymap::new(&cfg.keys);
+        let bw = toolbar::check(&cfg);
         let st = State::load();
         let home = dirs::home_dir().unwrap_or_else(|| "/".into());
         let mk = |paths: &Vec<String>, act: usize, view: &wincom_core::config::PanelView| {
@@ -125,8 +146,8 @@ impl App {
             let mut tabs: Vec<Tab> = paths
                 .iter()
                 .map(PathBuf::from)
-                .filter(|p| p.is_dir())
-                .map(|p| Tab::new(p.into(), cfg.show_hidden, sort))
+                .filter_map(|p| restore(&p))
+                .map(|l| Tab::new(l, cfg.show_hidden, sort))
                 .collect();
             if tabs.is_empty() {
                 tabs.push(Tab::new(home.clone().into(), cfg.show_hidden, sort));
@@ -182,6 +203,8 @@ impl App {
             ipc_rx: None,
             info: None,
             watcher: None,
+            arc_open: Default::default(),
+            pack_last: (wincom_core::archive::pack::PackFormat::Zip, 6),
             last_watch_reload: Instant::now(),
             tray: None,
             quitting: false,
@@ -206,6 +229,7 @@ impl App {
             app.start_hidden = app.tray.is_some();
         }
         warn.extend(kw);
+        warn.extend(bw);
         if !warn.is_empty() {
             app.modal = Some(Modal::Message {
                 title: "Configuration".into(),
@@ -261,15 +285,26 @@ impl App {
         if p.is_none() {
             self.msg(
                 "Not available here",
-                "The other panel does not show a folder on disk.".into(),
+                "The other panel shows an archive, and archives are read-only.\nOpen a folder there first."
+                    .into(),
             );
         }
         p
     }
     fn not_here(&mut self) {
+        let msg = if self.tab().loc.archive_file().is_some() {
+            "Archives are read-only: this command does not work inside one.\nCopy files out with F5."
+        } else {
+            "This command works only in a folder on disk."
+        };
+        self.msg("Not available here", msg.into());
+    }
+    /// An archive inside an archive cannot be opened as a folder yet.
+    fn not_in_archive_yet(&mut self) {
         self.msg(
             "Not available here",
-            "This command works only in a folder on disk.".into(),
+            "Opening an archive that is inside another archive is not supported yet.\nExtract it with F5 first."
+                .into(),
         );
     }
 
@@ -332,6 +367,8 @@ impl App {
             if let Some(parent) = p.parent() {
                 self.go(parent.to_path_buf(), name);
             }
+        } else if let Some(l) = Location::from_path(&p) {
+            self.go_to(l, None); // a folder inside an archive: /data/backup.zip/docs
         } else {
             self.msg(
                 "Error",
@@ -349,6 +386,8 @@ impl App {
                 p.parent().map(Path::to_path_buf).unwrap_or_default().into(),
                 p.file_name().map(|n| n.to_string_lossy().into_owned()),
             )
+        } else if let Some(l) = Location::from_path(&p) {
+            (l, None) // a folder inside an archive: wincom /data/backup.zip/docs
         } else {
             return self.msg(
                 "Error",
@@ -406,7 +445,26 @@ impl App {
             return "Parent directory".into();
         }
         let Some(path) = t.loc.entry_path(&e) else {
-            return e.name.clone();
+            // inside an archive: what the archive says
+            let mut parts = vec![e.name.clone()];
+            if !e.is_dir {
+                parts.push(format!(
+                    "{} ({} bytes)",
+                    wincom_core::entry::format_size(e.size),
+                    wincom_core::entry::format_size_full(e.size)
+                ));
+            }
+            if let Some(mt) = e.mtime {
+                parts.push(
+                    chrono::DateTime::<chrono::Local>::from(mt)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string(),
+                );
+            }
+            if let Some(f) = t.loc.archive_file() {
+                parts.push(format!("in {}", f.display()));
+            }
+            return parts.join("   |   ");
         };
         if let Some((p, m, s, text)) = &self.info {
             if *p == path && *m == e.mtime && *s == e.size {
@@ -611,6 +669,8 @@ impl App {
             return;
         }
         self.last_poll = Instant::now();
+        // archives no tab shows any more leave the cache (performance rule 3)
+        wincom_core::archive::trim();
         let drives = wincom_core::drives::list();
         if drives != self.drives {
             self.drives = drives;
@@ -695,6 +755,8 @@ impl eframe::App for App {
             ctx.memory_mut(|m| m.stop_text_input());
         }
         self.poll_queue();
+        self.poll_archive_opens();
+        self.poll_listing_passwords();
         if !self.queue.active() {
             self.quit_warned = false; // the next quit with new operations running asks again
         }
@@ -758,6 +820,13 @@ impl eframe::App for App {
         egui::Panel::top("menu").show(ui, |ui| {
             menu_pick = self.menu_bar(ui);
         });
+        if !self.cfg.toolbar.is_empty() {
+            egui::Panel::top("toolbar").show(ui, |ui| {
+                if let Some(a) = self.toolbar(ui) {
+                    menu_pick = Some(a);
+                }
+            });
+        }
         if let Some(a) = menu_pick {
             if a == Action::Quit {
                 self.quit(&ctx);
@@ -853,7 +922,6 @@ impl eframe::App for App {
                         i,
                         size,
                         row_h,
-                        &self.drives,
                         self.path_edit
                             .as_mut()
                             .filter(|p| p.0 == i)
@@ -927,6 +995,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_state();
+        self.arc_open.temp.cleanup();
         if self.ipc_rx.is_some() {
             let _ = std::fs::remove_file(ipc::socket_path());
         }

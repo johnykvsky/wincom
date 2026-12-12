@@ -1,4 +1,5 @@
 //! UI-independent core of wincom: directory listing, sorting, file operations, configuration.
+pub mod archive;
 pub mod autostart;
 pub mod checksum;
 pub mod config;

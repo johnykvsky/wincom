@@ -30,6 +30,9 @@ impl App {
             Action::Home => self.tab().set_cursor(0),
             Action::End => self.tab().set_cursor(isize::MAX / 2),
             Action::Open => self.open_current(),
+            Action::OpenArchive => self.open_archive(),
+            Action::Pack => self.pack_dialog(),
+            Action::ExtractArchive => self.extract_archive_dialog(),
             Action::Parent => {
                 if let Some((parent, name)) = self.tab().loc.parent() {
                     self.go_to(parent, Some(name));
@@ -239,7 +242,11 @@ impl App {
                     return;
                 }
                 let Some(path) = self.tab().current_path() else {
-                    return self.not_here();
+                    return self.open_in_archive(if a == Action::View {
+                        OpenHow::View
+                    } else {
+                        OpenHow::Edit
+                    });
                 };
                 if a == Action::View && self.cfg.internal_viewer {
                     self.open_viewer(path);
@@ -249,6 +256,7 @@ impl App {
                     self.msg("Error", err.to_string());
                 }
             }
+            Action::Copy if self.tab().loc.archive_file().is_some() => self.extract_dialog(),
             Action::Copy | Action::Move => {
                 if self.fs_cwd().is_none() {
                     return;
@@ -404,11 +412,66 @@ impl App {
             self.go_to(child, None);
         } else {
             let Some(path) = self.tab().current_path() else {
-                return self.not_here();
+                return self.open_in_archive(OpenHow::Open);
             };
+            // an archive by its name opens as a folder - checked by content too (reads this one file only);
+            // documents that are ZIP inside (.docx, .odt, ...) go to their application
+            if wincom_core::archive::looks_like_archive(&e.name)
+                && wincom_core::archive::detect(&path).is_some()
+            {
+                return self.go_to(Location::archive_root(path), None);
+            }
             if let Err(err) = self.run_tool("xdg-open", &path) {
                 self.msg("Error", err.to_string());
             }
+        }
+    }
+
+    /// F5 inside an archive: extract the selection (or the entry under the cursor) into the other panel's folder.
+    pub(super) fn extract_dialog(&mut self) {
+        let Some((a, nodes)) = self.tab().archive_nodes() else {
+            return;
+        };
+        if !wincom_core::archive::has_password(&a.path)
+            && nodes.iter().any(|&n| a.index.any_encrypted(n))
+        {
+            return self.ask_password(&a.path, archive_ui::Retry::Extract, false);
+        }
+        let Some(dest) = self.other_fs_dir() else {
+            return;
+        };
+        let what = if nodes.len() == 1 {
+            a.index.node(nodes[0]).name.clone()
+        } else {
+            format!("{} items", nodes.len())
+        };
+        self.modal = Some(Modal::Input {
+            title: "Extract".into(),
+            label: format!("Extract \"{what}\" to:\n(a folder that does not exist yet is created)"),
+            text: dest.display().to_string() + "/",
+            kind: InputKind::Extract(a, nodes),
+            first: true,
+        });
+    }
+
+    /// Ctrl+PgDn: the file under the cursor as an archive, whatever its name.
+    pub(super) fn open_archive(&mut self) {
+        let Some(e) = self.tab().current().filter(|e| !e.is_dir).cloned() else {
+            return;
+        };
+        let Some(path) = self.tab().current_path() else {
+            return self.not_in_archive_yet();
+        };
+        if wincom_core::archive::detect(&path).is_some() {
+            self.go_to(Location::archive_root(path), None);
+        } else {
+            self.msg(
+                "Open archive",
+                format!(
+                    "\"{}\" is not an archive wincom can open (ZIP, 7z, tar).",
+                    e.name
+                ),
+            );
         }
     }
 
@@ -448,6 +511,7 @@ impl App {
             Err(e) => return self.msg("Settings", format!("{e}\nNothing was changed.")),
         };
         let (keymap, mut warn) = Keymap::new(&cfg.keys);
+        warn.extend(toolbar::check(&cfg));
         let (t, tw) = Theme::load(&cfg.theme);
         let theme_ok = tw.is_none();
         warn.extend(tw);

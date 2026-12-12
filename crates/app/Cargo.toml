@@ -1,6 +1,6 @@
 [package]
 name = "wincom"
-version = "0.0.4"
+version = "0.0.6"
 edition = "2021"
 
 [dependencies]
@@ -8,4 +8,8 @@ wincom-core = { path = "../core" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
+egui-phosphor = { version = "0.15", default-features = false, features = ["regular"] }
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+
+[dev-dependencies]
+zip = { version = "9.9", default-features = false }

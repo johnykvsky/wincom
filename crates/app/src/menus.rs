@@ -62,6 +62,9 @@ impl App {
             });
             ui.menu_button("Commands", |ui| {
                 item(ui, &mut pick, "Find files...", Action::Search);
+                item(ui, &mut pick, "Open as archive", Action::OpenArchive);
+                item(ui, &mut pick, "Create archive...", Action::Pack);
+                item(ui, &mut pick, "Extract archive...", Action::ExtractArchive);
                 item(ui, &mut pick, "Calculate folder sizes", Action::CalcSizes);
                 item(ui, &mut pick, "Operations queue...", Action::Operations);
                 item(ui, &mut pick, "Checksums...", Action::Checksum);

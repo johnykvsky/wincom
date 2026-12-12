@@ -202,3 +202,129 @@ fn delete_question_names_what_is_deleted() {
         "Move 2 items to trash?"
     );
 }
+
+fn load(t: &mut panel::Tab) {
+    while t.loading.is_some() {
+        t.poll_load(true);
+    }
+}
+
+fn stored_zip(path: &Path, files: &[(&str, &[u8])]) {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for (name, data) in files {
+        w.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+#[test]
+fn browsing_into_an_archive_and_back_out() {
+    use wincom_core::location::Location;
+    let d = tmp("arc");
+    let z = d.join("b.zip");
+    stored_zip(&z, &[("docs/a.txt", b"aa"), ("top.txt", b"t")]);
+    let mut t = panel::Tab::new(d.clone().into(), true, Sort::default());
+    load(&mut t);
+    assert!(t.archive.is_none(), "a folder holds no archive");
+    // the archive's root: entries come from the index, none has a path on disk
+    t.navigate(Location::archive_root(z.clone()), None, true);
+    load(&mut t);
+    assert!(t.error.is_none(), "{:?}", t.error);
+    assert!(
+        t.archive.is_some(),
+        "the tab keeps the archive while it shows it"
+    );
+    let names: Vec<_> = t.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["..", "docs", "top.txt"]);
+    at(&mut t, "top.txt");
+    assert!(t.sources().is_empty() && t.current_path().is_none());
+    // into a folder of the archive and back: the cursor comes back to it
+    let docs = t.entries.iter().find(|e| e.name == "docs").unwrap().clone();
+    let inside = t.loc.child(&docs);
+    t.navigate(inside, None, true);
+    load(&mut t);
+    assert_eq!(
+        t.entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["..", "a.txt"]
+    );
+    assert_eq!(t.entries[1].size, 2);
+    let (up, name) = t.loc.parent().unwrap();
+    t.navigate(up, Some(name), true);
+    load(&mut t);
+    assert_eq!(t.current().unwrap().name, "docs");
+    // out of the archive: back in its folder, on the archive, and the archive is let go
+    let (up, name) = t.loc.parent().unwrap();
+    assert_eq!(up, Location::Dir(d.clone()));
+    t.navigate(up, Some(name), true);
+    load(&mut t);
+    assert_eq!(t.current().unwrap().name, "b.zip");
+    assert!(t.archive.is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn saved_tabs_inside_archives_are_restored_or_fall_back() {
+    use wincom_core::location::Location;
+    let d = tmp("restore");
+    let z = d.join("b.zip");
+    stored_zip(&z, &[("docs/a.txt", b"aa")]);
+    assert_eq!(
+        restore(&z.join("docs")),
+        Some(Location::Archive {
+            file: z.clone(),
+            inner: "docs".into()
+        })
+    );
+    std::fs::write(&z, "not a zip any more").unwrap();
+    assert_eq!(
+        restore(&z.join("docs")),
+        Some(Location::Dir(d.clone())),
+        "falls back to its folder"
+    );
+    assert_eq!(
+        restore(&d.join("gone/folder")),
+        None,
+        "a folder that is gone is dropped, as before"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn extract_picks_the_selected_archive_entries() {
+    use wincom_core::location::Location;
+    let d = tmp("arc_nodes");
+    let z = d.join("b.zip");
+    stored_zip(
+        &z,
+        &[("docs/a.txt", b"aa"), ("top.txt", b"t"), ("z.txt", b"z")],
+    );
+    let mut t = panel::Tab::new(d.clone().into(), true, Sort::default());
+    load(&mut t);
+    assert!(t.archive_nodes().is_none(), "not in an archive");
+    t.navigate(Location::archive_root(z.clone()), None, true);
+    load(&mut t);
+    at(&mut t, "..");
+    assert!(t.archive_nodes().is_none(), "`..` is never extracted");
+    at(&mut t, "top.txt");
+    let (a, n) = t.archive_nodes().unwrap();
+    assert_eq!(
+        n.iter().map(|&k| a.index.path_of(k)).collect::<Vec<_>>(),
+        ["top.txt"]
+    );
+    t.selected.insert("docs".into());
+    t.selected.insert("z.txt".into());
+    let (a, n) = t.archive_nodes().unwrap();
+    let mut got: Vec<_> = n.iter().map(|&k| a.index.path_of(k)).collect();
+    got.sort();
+    assert_eq!(got, ["docs", "z.txt"], "the selection wins over the cursor");
+    // F3 / F4 / Enter work on the entry under the cursor, whatever is selected
+    let (a, n) = t.archive_current().unwrap();
+    assert_eq!(a.index.path_of(n), "top.txt");
+    let _ = std::fs::remove_dir_all(&d);
+}

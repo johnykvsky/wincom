@@ -99,9 +99,21 @@ pub struct ViewerWin {
     bar_focus: bool,
     focus_bar: bool,
     task: Option<Task>,
+    /// mouse selection as byte offsets (anchor, cursor); in hex mode both ends are bytes included
+    sel: Option<(u64, u64)>,
+    /// in hex mode, the selection was made in the hex column (copied as hex), not the ASCII one
+    sel_hex: bool,
+    /// in hex mode, the press became a drag (a plain click selects nothing)
+    sel_moved: bool,
+    /// the primary button went down on the text and is still held
+    selecting: bool,
+    /// text rows drawn in the last frame: (start, start of the next row of the same line)
+    vis_rows: Vec<(u64, Option<u64>)>,
 }
 
 const SB_W: f32 = 14.0;
+/// most bytes put on the clipboard by one copy
+const MAX_COPY: u64 = 64 << 20;
 
 impl ViewerWin {
     pub fn open(id: u64, path: PathBuf) -> ViewerWin {
@@ -137,7 +149,76 @@ impl ViewerWin {
             bar_focus: false,
             focus_bar: false,
             task: None,
+            sel: None,
+            sel_hex: false,
+            sel_moved: false,
+            selecting: false,
+            vis_rows: Vec::new(),
         }
+    }
+
+    /// The selected byte range [start, end), if anything is selected.
+    fn sel_range(&self) -> Option<(u64, u64)> {
+        let (a, c) = self.sel?;
+        let (s, e) = (a.min(c), a.max(c));
+        if self.mode == Mode::Hex {
+            (a != c || self.sel_moved).then_some((s, e + 1))
+        } else {
+            (s < e).then_some((s, e))
+        }
+    }
+
+    fn select_all(&mut self) {
+        let Ok(d) = &self.doc else { return };
+        if d.size == 0 {
+            return;
+        }
+        self.sel = Some(if self.mode == Mode::Hex {
+            (0, d.size - 1)
+        } else {
+            (d.bom, d.size)
+        });
+        self.sel_hex = true;
+        self.sel_moved = true;
+    }
+
+    /// Puts the selection on the clipboard: decoded text, or in the hex column `41 0A ...`.
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        let (Ok(d), Some((s, e))) = (&self.doc, self.sel_range()) else {
+            return;
+        };
+        let text = if self.mode == Mode::Hex {
+            let b = d.read_at(s, (e - s).min(MAX_COPY / 3) as usize);
+            if self.sel_hex {
+                b.iter()
+                    .map(|v| format!("{v:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                b.iter()
+                    .map(|&c| {
+                        if (0x20..0x7f).contains(&c) {
+                            c as char
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect()
+            }
+        } else {
+            d.text_range(s, e, MAX_COPY)
+        };
+        let cap = if self.mode == Mode::Hex {
+            MAX_COPY / 3
+        } else {
+            MAX_COPY
+        };
+        self.note = if e - s > cap {
+            format!("Copied only the first {}", format_size(cap))
+        } else {
+            String::new()
+        };
+        ctx.copy_text(text);
     }
 
     fn scroll_rows(&mut self, n: isize) {
@@ -179,6 +260,7 @@ impl ViewerWin {
         if m == self.mode {
             return;
         }
+        self.sel = None;
         if let Ok(d) = &self.doc {
             match m {
                 Mode::Hex => self.hex_top = self.top & !15,
@@ -410,6 +492,7 @@ impl ViewerWin {
         let Ok(d) = &mut self.doc else { return };
         d.set_encoding(enc);
         d.binary = false;
+        self.sel = None;
         self.top = d.line_start_of((self.top + 1).min(d.size)).max(d.bom);
         self.hscroll = 0;
         self.found = None;
@@ -453,6 +536,7 @@ impl ViewerWin {
                 self.top = d.bom;
                 self.hex_top = 0;
                 self.found = None;
+                self.sel = None;
             } // truncated / rotated
             self.end();
         }
@@ -710,6 +794,10 @@ impl ViewerWin {
         let (events, scroll) = ctx.input(|i| (i.events.clone(), i.smooth_scroll_delta));
         let page = self.rows.saturating_sub(1).max(1) as isize;
         for ev in events {
+            if ev == Event::Copy && !self.bar_focus {
+                self.copy_selection(ctx);
+                continue;
+            }
             let Event::Key {
                 key,
                 pressed: true,
@@ -740,6 +828,7 @@ impl ViewerWin {
                 continue;
             } // typing in the find / go-to field
             match key {
+                Key::A if m.ctrl => self.select_all(),
                 Key::Enter if self.bar == Bar::Find || self.found.is_some() => self.find(!m.shift),
                 Key::F => {
                     self.follow = {
@@ -816,6 +905,52 @@ impl ViewerWin {
         let (pad, text_w) = (10.0, rect.width() - SB_W - 20.0);
         self.cols = ((text_w / cw) as usize).max(1);
         self.rows = ((rect.height() / rh) as usize).max(1);
+        let track_left = rect.right() - SB_W;
+
+        // mouse selection (hit-tested against the rows drawn in the previous frame)
+        let (pressed, down, shift, ptr) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.modifiers.shift,
+                i.pointer.interact_pos(),
+            )
+        });
+        let mut autoscroll = 0isize;
+        if pressed && resp.hovered() {
+            if let Some(pt) = ptr.filter(|p| p.x < track_left - 4.0) {
+                let extend = shift && self.sel.is_some();
+                if !extend {
+                    self.sel_hex = (pt.x - rect.left() - pad) / cw < 59.5;
+                }
+                let o = self.hit(doc, pt, rect, cw, rh);
+                self.sel = match self.sel {
+                    Some((a, _)) if extend => Some((a, o)),
+                    _ => Some((o, o)),
+                };
+                self.sel_moved = extend;
+                self.selecting = true;
+            }
+        } else if self.selecting {
+            match ptr.filter(|_| down) {
+                Some(pt) => {
+                    let o = self.hit(doc, pt, rect, cw, rh);
+                    if let Some((a, c)) = &mut self.sel {
+                        *c = o;
+                        self.sel_moved |= *a != o;
+                    }
+                    if pt.y < rect.top() {
+                        autoscroll = -1;
+                    } else if pt.y > rect.bottom() {
+                        autoscroll = 1;
+                    }
+                }
+                None => self.selecting = false,
+            }
+        }
+        let sel = self.sel_range();
+        let sel_bg = ui.visuals().selection.bg_fill;
+        let mut drawn = Vec::new();
         let mut y = rect.top() + 2.0;
 
         if self.mode == Mode::Hex {
@@ -845,23 +980,30 @@ impl ViewerWin {
                         }
                     })
                     .collect();
-                if let Some((fs, fl, _)) = self.found {
-                    for i in 0..b.len() {
-                        let o = off + i as u64;
-                        if o >= fs && o < fs + fl {
-                            for (col, w) in
-                                [(10 + i * 3 + usize::from(i >= 8), 2.0f32), (60 + i, 1.0)]
-                            {
-                                p.rect_filled(
-                                    Rect::from_min_size(
-                                        egui::pos2(rect.left() + pad + col as f32 * cw, y),
-                                        Vec2::new(w * cw, rh),
-                                    ),
-                                    2.0,
-                                    pal.cursor_bg.gamma_multiply(0.85),
-                                );
-                            }
-                        }
+                for i in 0..b.len() {
+                    let o = off + i as u64;
+                    let in_found = self.found.is_some_and(|(fs, fl, _)| o >= fs && o < fs + fl);
+                    let in_sel = sel.is_some_and(|(s, e)| o >= s && o < e);
+                    if !in_found && !in_sel {
+                        continue;
+                    }
+                    // a selected byte is joined to the next selected one in the hex column
+                    let joined =
+                        in_sel && i != 7 && i + 1 < b.len() && sel.is_some_and(|(_, e)| o + 1 < e);
+                    let hex_w = if joined { 3.0 } else { 2.0 };
+                    for (col, w) in [(10 + i * 3 + usize::from(i >= 8), hex_w), (60 + i, 1.0f32)] {
+                        p.rect_filled(
+                            Rect::from_min_size(
+                                egui::pos2(rect.left() + pad + col as f32 * cw, y),
+                                Vec2::new(w * cw, rh),
+                            ),
+                            if in_found { 2.0 } else { 0.0 },
+                            if in_found {
+                                pal.cursor_bg.gamma_multiply(0.85)
+                            } else {
+                                sel_bg
+                            },
+                        );
                     }
                 }
                 p.text(
@@ -890,6 +1032,34 @@ impl ViewerWin {
             let mut shown = 0;
             'lines: loop {
                 for (ri, r) in lay.rows.iter().enumerate().skip(idx) {
+                    let next_in_line = lay.rows.get(ri + 1).map(|n| n.start);
+                    drawn.push((r.start, next_in_line));
+                    if let Some((s, e)) = sel {
+                        let row_end = next_in_line.unwrap_or(lay.next);
+                        if s < row_end.max(r.start + 1) && e > r.start {
+                            let content_end =
+                                next_in_line.unwrap_or_else(|| doc.line_end(r.start).0);
+                            let hs = if self.wrap { 0 } else { self.hscroll as i64 };
+                            let col = |o: u64| {
+                                doc.column_at(r.start, o.clamp(r.start, content_end)) as i64 - hs
+                            };
+                            let c0 = col(s);
+                            // a selected line break shows as one more cell
+                            let c1 = col(e) + i64::from(next_in_line.is_none() && e > content_end);
+                            let lim = self.cols as i64 + 1;
+                            let (a, b) = (c0.clamp(0, lim) as f32, c1.clamp(0, lim) as f32);
+                            if b > a {
+                                p.rect_filled(
+                                    Rect::from_min_size(
+                                        egui::pos2(rect.left() + pad + a * cw, y),
+                                        Vec2::new((b - a) * cw, rh),
+                                    ),
+                                    0.0,
+                                    sel_bg,
+                                );
+                            }
+                        }
+                    }
                     if let Some((fs, _, nch)) = self.found {
                         let row_end = lay.rows.get(ri + 1).map(|n| n.start).unwrap_or(lay.next);
                         if fs >= r.start && fs < row_end {
@@ -956,7 +1126,29 @@ impl ViewerWin {
             Vec2::new(SB_W - 4.0, th),
         );
         p.rect_filled(thumb, 3.0, pal.path_inactive_bg);
-        if resp.dragged() || resp.clicked() {
+        self.vis_rows = drawn;
+
+        let (mut want_copy, mut want_all) = (false, false);
+        resp.context_menu(|ui| {
+            if ui
+                .add_enabled(
+                    sel.is_some(),
+                    egui::Button::new("Copy to clipboard").shortcut_text("Ctrl+C"),
+                )
+                .clicked()
+            {
+                want_copy = true;
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Select all").shortcut_text("Ctrl+A"))
+                .clicked()
+            {
+                want_all = true;
+                ui.close();
+            }
+        });
+        if !self.selecting && (resp.dragged() || resp.clicked()) {
             if let Some(pt) = resp.interact_pointer_pos() {
                 if pt.x >= track.left() - 4.0 {
                     self.goto_fraction(
@@ -965,6 +1157,49 @@ impl ViewerWin {
                 }
             }
         }
+        if autoscroll != 0 {
+            self.scroll_rows(autoscroll);
+            ui.ctx().request_repaint();
+        }
+        if want_all {
+            self.select_all();
+        }
+        if want_copy {
+            self.copy_selection(ui.ctx());
+        }
+    }
+
+    /// The byte offset under `pt`: in text mode the character boundary nearest to it, in hex mode the
+    /// byte in the column the selection started in. Points outside the text are clamped to it.
+    fn hit(&self, doc: &Doc, pt: egui::Pos2, rect: Rect, cw: f32, rh: f32) -> u64 {
+        let row = ((pt.y - rect.top() - 2.0) / rh).floor();
+        let x = (pt.x - rect.left() - 10.0) / cw;
+        if self.mode == Mode::Hex {
+            let row = row.clamp(0.0, self.rows.saturating_sub(1) as f32) as u64;
+            let col = x.floor() as i64;
+            let i = if self.sel_hex {
+                let rel = col - 10;
+                (if rel >= 24 { rel - 1 } else { rel }).div_euclid(3)
+            } else {
+                col - 60
+            };
+            let o = self.hex_top + row * 16 + i.clamp(0, 15) as u64;
+            return o.min(doc.size.saturating_sub(1));
+        }
+        let Some(last) = self.vis_rows.len().checked_sub(1) else {
+            return doc.bom;
+        };
+        let hs = if self.wrap { 0 } else { self.hscroll };
+        let (r, col) = if row < 0.0 {
+            (0, 0)
+        } else if row as usize > last {
+            (last, usize::MAX)
+        } else {
+            (row as usize, x.round().max(0.0) as usize + hs)
+        };
+        let (start, next) = self.vis_rows[r];
+        let end = next.unwrap_or_else(|| doc.line_end(start).0);
+        doc.offset_at_column(start, end, col)
     }
 }
 

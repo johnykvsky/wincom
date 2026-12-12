@@ -4,11 +4,30 @@ use super::*;
 pub(super) enum InputKind {
     Copy(Vec<PathBuf>),
     Move(Vec<PathBuf>),
+    /// entries (index nodes) of an archive shown in the active tab
+    Extract(Arc<wincom_core::archive::Archive>, Vec<usize>),
+    /// "Extract archive": the whole archive file
+    ExtractFile(PathBuf),
+    /// the password of an archive, and what to do once it is known
+    Password(PathBuf, archive_ui::Retry),
     MkDir,
     /// the file, and the text the dialog started with (its name, possibly not exactly displayable)
     Rename(PathBuf, String),
     SelectMask(bool),
     Link(PathBuf, bool),
+}
+
+impl InputKind {
+    /// copy / move / extract: can also go to the queue
+    fn is_transfer(&self) -> bool {
+        matches!(
+            self,
+            InputKind::Copy(_)
+                | InputKind::Move(_)
+                | InputKind::Extract(..)
+                | InputKind::ExtractFile(_)
+        )
+    }
 }
 
 pub(super) enum Modal {
@@ -31,6 +50,8 @@ pub(super) enum Modal {
     },
     Hotlist,
     About,
+    /// "Create archive" (Shift+F5)
+    Pack(Box<archive_ui::PackDialog>),
 }
 
 impl App {
@@ -56,8 +77,7 @@ impl App {
                 first,
             } => {
                 let mut ok = false;
-                let mut queued = matches!(kind, InputKind::Copy(_) | InputKind::Move(_))
-                    && ctx.input(|i| i.key_pressed(Key::F2));
+                let mut queued = kind.is_transfer() && ctx.input(|i| i.key_pressed(Key::F2));
                 if queued {
                     ok = true;
                 }
@@ -65,6 +85,7 @@ impl App {
                     ui.label(label.as_str());
                     let out = egui::TextEdit::singleline(text)
                         .desired_width(460.0)
+                        .password(matches!(kind, InputKind::Password(..)))
                         .show(ui);
                     if *first {
                         out.response.request_focus();
@@ -84,9 +105,7 @@ impl App {
                         if ui.button("OK").clicked() {
                             ok = true;
                         }
-                        if matches!(kind, InputKind::Copy(_) | InputKind::Move(_))
-                            && ui.button("Add to queue (F2)").clicked()
-                        {
+                        if kind.is_transfer() && ui.button("Add to queue (F2)").clicked() {
                             ok = true;
                             queued = true;
                         }
@@ -135,6 +154,7 @@ impl App {
                     keep = false;
                 }
             }
+            Modal::Pack(d) => keep = self.show_pack(ctx, d, enter, esc),
             Modal::Message { title, msg } => {
                 win(title).show(ctx, |ui| {
                     ui.label(msg.as_str());
@@ -195,6 +215,20 @@ impl App {
             InputKind::Move(src) => {
                 let d = expand(&text, &other);
                 self.start_op(OpKind::Move, src, Some(d), !queued);
+            }
+            InputKind::Password(file, retry) => {
+                wincom_core::archive::set_password(&file, text);
+                self.retry(retry);
+            }
+            InputKind::ExtractFile(file) => {
+                let d = expand(&text, &other);
+                self.queue.add_extract_file(file, d, !queued);
+                self.queue.tick();
+            }
+            InputKind::Extract(a, nodes) => {
+                let d = expand(&text, &other);
+                self.queue.add_extract(a, nodes, d, !queued);
+                self.queue.tick();
             }
             InputKind::Link(target, hard) => {
                 let mut link = expand(&text, &other);
@@ -289,7 +323,7 @@ impl App {
                 ui.add_space(4.0);
                 if c.is_dir {
                     ui.label(format!(
-                        "Copy the contents of \"{}\" into the existing folder?\nFiles that exist in both are asked about one by one.",
+                        "Put the contents of \"{}\" into the existing folder?\nFiles that exist in both are asked about one by one.",
                         c.src.display()
                     ));
                 } else {

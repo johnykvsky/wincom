@@ -307,6 +307,40 @@ impl Doc {
         col
     }
 
+    /// Byte offset under display column `col` of the row that starts at `row_start` and whose content
+    /// ends at `end` (tabs expanded). A click on the right half of a character lands after it;
+    /// past the end of the row it is `end`.
+    pub fn offset_at_column(&self, row_start: u64, end: u64, col: usize) -> u64 {
+        let end = end.max(row_start);
+        let chars = self.chars(row_start, end, col.saturating_add(2));
+        let mut c0 = 0usize;
+        for (i, &(c, off)) in chars.iter().enumerate() {
+            if c == '\r' && i + 1 == chars.len() {
+                return off;
+            }
+            let w = if c == '\t' { 8 - c0 % 8 } else { 1 };
+            if col < c0 + w.div_ceil(2) {
+                return off;
+            }
+            if col < c0 + w {
+                return chars.get(i + 1).map(|n| n.1).unwrap_or(end);
+            }
+            c0 += w;
+        }
+        end
+    }
+
+    /// Decodes the bytes in [start,end) as text in the current encoding, at most `max` bytes of them.
+    pub fn text_range(&self, start: u64, end: u64, max: u64) -> String {
+        let start = start.max(self.bom).min(self.size);
+        let end = end.min(self.size).min(start.saturating_add(max)).max(start);
+        self.chars(start, end, usize::MAX)
+            .into_iter()
+            .take_while(|&(_, o)| o < end)
+            .map(|(c, _)| c)
+            .collect()
+    }
+
     pub fn read_at(&self, off: u64, len: usize) -> Vec<u8> {
         if off >= self.size {
             return vec![];
@@ -578,6 +612,24 @@ mod tests {
         assert_eq!(mk("b", &[0x7a, 0xe0, 0xf3]).enc, Encoding::Latin1);
         assert_eq!(mk("c", &[0xFF, 0xFE, b'a', 0]).enc, Encoding::Utf16Le);
         assert!(mk("d", &[1, 0, 2, 0]).binary);
+    }
+    #[test]
+    fn columns_to_offsets_and_text_ranges() {
+        let d = mk("sel", "ab\tcż\r\nx".as_bytes());
+        let (end, _) = d.line_end(0); // the \r is still part of the content
+        assert_eq!(d.offset_at_column(0, end, 0), 0);
+        assert_eq!(d.offset_at_column(0, end, 1), 1);
+        assert_eq!(d.offset_at_column(0, end, 3), 2, "left half of the tab");
+        assert_eq!(d.offset_at_column(0, end, 6), 3, "right half of the tab");
+        assert_eq!(d.offset_at_column(0, end, 9), 4);
+        assert_eq!(
+            d.offset_at_column(0, end, 40),
+            6,
+            "past the end stops before \\r"
+        );
+        assert_eq!(d.text_range(1, 6, u64::MAX), "b\tcż");
+        assert_eq!(d.text_range(0, 100, u64::MAX), "ab\tcż\r\nx");
+        assert_eq!(d.text_range(0, 100, 2), "ab");
     }
     #[test]
     fn lines_and_tabs() {

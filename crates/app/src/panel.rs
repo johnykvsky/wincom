@@ -1,14 +1,13 @@
 use crate::theme::Pal;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Vec2};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use wincom_core::config::PanelView;
-use wincom_core::drives::{self, Drive};
 use wincom_core::entry::{self, Entry, Sort, SortKey};
-use wincom_core::location::Location;
+use wincom_core::location::{Listing, Location};
 use wincom_core::sizes::{self, SizeJob};
 
 /// The marked names. Remembers that it was touched, so that totals are only recomputed then.
@@ -60,6 +59,9 @@ pub struct Tab {
     pub sort: Sort,
     pub mtime: Option<SystemTime>,
     pub error: Option<String>,
+    /// the listing failed for want of a (right) password; `password_asked` once the user was asked about it
+    pub password: Option<wincom_core::archive::PasswordProblem>,
+    pub password_asked: bool,
     pub space: Option<(u64, u64)>,
     pub want_scroll: bool,
     pub offset: f32,
@@ -71,6 +73,8 @@ pub struct Tab {
     pub loading: Option<(std::sync::mpsc::Receiver<Loaded>, Option<String>)>,
     /// the folder changed while it was loading: load it once more afterwards
     stale: bool,
+    /// the archive this tab shows (kept while it shows it: the archive cache never drops it meanwhile)
+    pub archive: Option<Arc<wincom_core::archive::Archive>>,
 }
 
 /// How long the UI waits for a folder before showing "Loading...".
@@ -78,7 +82,7 @@ pub const QUICK_LOAD: Duration = Duration::from_millis(30);
 
 pub struct Loaded {
     loc: Location,
-    res: Result<Vec<Entry>, String>,
+    res: Result<Listing, (String, Option<wincom_core::archive::PasswordProblem>)>,
     mtime: Option<SystemTime>,
     space: Option<(u64, u64)>,
 }
@@ -94,6 +98,8 @@ impl Tab {
             sort,
             mtime: None,
             error: None,
+            password: None,
+            password_asked: false,
             space: None,
             want_scroll: true,
             offset: 0.0,
@@ -102,6 +108,7 @@ impl Tab {
             size_jobs: HashMap::new(),
             loading: None,
             stale: false,
+            archive: None,
         };
         t.reload(show_hidden, None);
         t
@@ -126,6 +133,50 @@ impl Tab {
                 .filter_map(|e| self.loc.entry_path(e))
                 .collect()
         }
+    }
+
+    /// Inside an archive: the archive and the index nodes of the selection (or of the entry under the cursor).
+    /// `None` outside archives, before the archive is loaded, or when nothing is chosen.
+    pub fn archive_nodes(&self) -> Option<(Arc<wincom_core::archive::Archive>, Vec<usize>)> {
+        self.archive_nodes_of(!self.selected.is_empty())
+    }
+
+    /// Inside an archive: the archive and the index node of the entry under the cursor (not `..`).
+    pub fn archive_current(&self) -> Option<(Arc<wincom_core::archive::Archive>, usize)> {
+        self.archive_nodes_of(false).map(|(a, n)| (a, n[0]))
+    }
+
+    fn archive_nodes_of(
+        &self,
+        selection: bool,
+    ) -> Option<(Arc<wincom_core::archive::Archive>, Vec<usize>)> {
+        let Location::Archive { inner, .. } = &self.loc else {
+            return None;
+        };
+        let a = self.archive.clone()?;
+        let ix = &a.index;
+        let dir = ix.lookup(inner)?;
+        // shown names are unique within a folder
+        let by_name: HashMap<&str, usize> = ix
+            .children(dir)
+            .iter()
+            .map(|&k| (ix.node(k).name.as_str(), k))
+            .collect();
+        let node = |e: &Entry| by_name.get(e.name.as_str()).copied();
+        let nodes: Vec<usize> = if !selection {
+            self.current()
+                .filter(|e| !e.is_parent)
+                .and_then(node)
+                .into_iter()
+                .collect()
+        } else {
+            self.entries
+                .iter()
+                .filter(|e| !e.is_parent && self.selected.contains(&e.name))
+                .filter_map(node)
+                .collect()
+        };
+        (!nodes.is_empty()).then_some((a, nodes))
     }
 
     /// On-disk path of the entry under the cursor (not `..`).
@@ -176,11 +227,11 @@ impl Tab {
         std::thread::spawn(move || {
             let res = loc
                 .list(show_hidden)
-                .map(|mut v| {
-                    entry::sort_entries(&mut v, sort);
-                    v
+                .map(|mut l| {
+                    entry::sort_entries(&mut l.entries, sort);
+                    l
                 })
-                .map_err(|e| e.to_string());
+                .map_err(|e| (e.to_string(), wincom_core::archive::PasswordProblem::of(&e)));
             let mtime = loc.mtime();
             let space = loc.space();
             let _ = tx.send(Loaded {
@@ -240,12 +291,17 @@ impl Tab {
         }
         match l.res {
             Ok(v) => {
-                self.entries = v;
+                self.entries = v.entries;
+                self.archive = v.archive;
                 self.error = None;
+                self.password = None;
             }
-            Err(e) => {
+            Err((e, pw)) => {
                 self.entries.clear();
+                self.archive = None;
                 self.error = Some(e);
+                self.password = pw;
+                self.password_asked = false;
             }
         }
         if self.loc.parent().is_some() {
@@ -553,7 +609,6 @@ pub fn draw(
     idx: usize,
     size: f32,
     row_h: f32,
-    drives: &[Drive],
     path_edit: Option<&mut (String, bool)>,
     quick: Option<(&str, bool)>,
 ) -> PanelEvent {
@@ -571,7 +626,6 @@ pub fn draw(
                 width: ui.available_width(),
             };
             let loc = panel.tabs[panel.active].loc.clone();
-            drive_bar(ui, &c, drives, loc.host_dir(), &mut ev);
             space_bar(ui, &c, panel.tabs[panel.active].space, &mut ev);
             if panel.tabs.len() > 1 {
                 tab_bar(ui, &c, panel, &mut ev);
@@ -584,44 +638,6 @@ pub fn draw(
             status_line(ui, &c, tab, quick, &mut ev);
         });
     ev
-}
-
-/// Home + mounted drives; a click opens one in this panel.
-fn drive_bar(ui: &mut egui::Ui, c: &DrawCtx, drives: &[Drive], path: &Path, ev: &mut PanelEvent) {
-    let (bar, _) = c.strip(ui, c.row_h, Sense::hover());
-    let cur = drives::containing(drives, path);
-    let mut entries: Vec<(String, PathBuf, Option<usize>)> = vec![];
-    if let Some(h) = dirs::home_dir() {
-        entries.push(("Home".into(), h, None));
-    }
-    for (i, d) in drives.iter().enumerate() {
-        entries.push((d.label.clone(), d.mount.clone(), Some(i)));
-    }
-    let mut x = bar.left() + 6.0;
-    for (k, (label, target, di)) in entries.into_iter().enumerate() {
-        let w = c.text_width(ui, &label) + 24.0;
-        if x + w > bar.right() - 4.0 {
-            break;
-        }
-        let r = Rect::from_min_size(egui::pos2(x, bar.top() + 3.0), Vec2::new(w, c.row_h - 6.0));
-        let hint = di.map(|i| {
-            let d = &drives[i];
-            format!("{}\n{} ({})", d.mount.display(), d.device, d.fstype)
-        });
-        let is_cur = di.is_some() && di == cur;
-        if c.bar_button(
-            ui,
-            r,
-            ui.make_persistent_id(("drive", c.idx, k)),
-            &label,
-            is_cur,
-            hint,
-        ) {
-            ev.drive_click = Some(target);
-            ev.activate = true;
-        }
-        x += w + 4.0;
-    }
 }
 
 /// Free space (like the drive line in Total Commander), and quick jumps at the right end like Double
@@ -1241,7 +1257,10 @@ mod tests {
         // the running load still gets through (it was started before the file appeared) ...
         tx.send(Loaded {
             loc: d.clone().into(),
-            res: Ok(vec![]),
+            res: Ok(Listing {
+                entries: vec![],
+                archive: None,
+            }),
             mtime: None,
             space: None,
         })

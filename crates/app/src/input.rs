@@ -30,7 +30,10 @@ impl App {
         }
         match key {
             Key::Escape => {
-                self.quick = None;
+                // first ends quick search, then closes the operations window
+                if self.quick.take().is_none() {
+                    self.ops_window = false;
+                }
                 return;
             }
             Key::Backspace if typing && !m.ctrl => {

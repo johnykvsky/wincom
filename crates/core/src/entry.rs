@@ -112,6 +112,27 @@ fn bare_entry(name: String, raw: OsString, is_link: bool, is_dir: bool) -> Entry
     }
 }
 
+impl Entry {
+    /// An entry that is not a file on disk (inside an archive): everything is given.
+    pub fn virtual_entry(
+        name: String,
+        is_dir: bool,
+        is_link: bool,
+        size: u64,
+        mtime: Option<SystemTime>,
+        mode: u32,
+    ) -> Entry {
+        Entry {
+            size,
+            mtime,
+            mode,
+            unknown: false,
+            raw: OsString::from(&name),
+            ..bare_entry(name, OsString::new(), is_link, is_dir)
+        }
+    }
+}
+
 fn make_entry(
     name: String,
     raw: OsString,

@@ -30,6 +30,12 @@ pub enum Action {
     Home,
     End,
     Open,
+    /// open the file under the cursor as an archive, whatever its name (Ctrl+PgDn)
+    OpenArchive,
+    /// pack the selection into a new archive (Shift+F5)
+    Pack,
+    /// extract the archive under the cursor (or, inside an archive, the selection)
+    ExtractArchive,
     Parent,
     Root,
     HomeDir,
@@ -94,6 +100,9 @@ const NAMES: &[(&str, Action)] = &[
     ("home", Action::Home),
     ("end", Action::End),
     ("open", Action::Open),
+    ("open_archive", Action::OpenArchive),
+    ("pack", Action::Pack),
+    ("extract_archive", Action::ExtractArchive),
     ("parent", Action::Parent),
     ("root", Action::Root),
     ("home_dir", Action::HomeDir),
@@ -129,6 +138,11 @@ const NAMES: &[(&str, Action)] = &[
     ("theme_dark", Action::ThemeDark),
     ("about", Action::About),
 ];
+
+/// The config name of an action ("pack", "search", ...).
+pub fn action_name(a: Action) -> &'static str {
+    NAMES.iter().find(|(_, x)| *x == a).map_or("?", |(n, _)| n)
+}
 
 pub fn parse_action(s: &str) -> Option<Action> {
     NAMES.iter().find(|(n, _)| *n == s).map(|(_, a)| *a)

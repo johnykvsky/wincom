@@ -1,5 +1,6 @@
 //! Operations queue: copy/move/delete jobs that run one after another (queued) or right away (immediate),
 //! with pause, cancel, reordering and speed / time-left estimates.
+use crate::archive::Archive;
 use crate::ops::{self, OpKind, Policy, Progress};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -18,8 +19,13 @@ pub enum JobState {
 pub struct Job {
     pub id: u64,
     pub kind: OpKind,
+    /// what the job works on; for an extraction the entries' shown paths (`/data/b.zip/docs`)
     pub sources: Vec<PathBuf>,
     pub dest: Option<PathBuf>,
+    /// for [`OpKind::Extract`]: the archive and the entries (index nodes) to extract
+    pub extract: Option<(Arc<Archive>, Vec<usize>)>,
+    /// for [`OpKind::Pack`]: how to pack (`dest` is the archive file)
+    pub pack: Option<crate::archive::pack::PackOptions>,
     /// runs in parallel with everything else instead of waiting its turn
     pub immediate: bool,
     pub state: JobState,
@@ -90,6 +96,68 @@ impl Queue {
         dest: Option<PathBuf>,
         immediate: bool,
     ) -> u64 {
+        self.push(kind, sources, dest, None, immediate)
+    }
+
+    /// Adds an extraction of `nodes` of `a` into the folder `dest` (created when missing).
+    pub fn add_extract(
+        &mut self,
+        a: Arc<Archive>,
+        nodes: Vec<usize>,
+        dest: PathBuf,
+        immediate: bool,
+    ) -> u64 {
+        let shown = nodes
+            .iter()
+            .map(|&n| a.path.join(a.index.path_of(n)))
+            .collect();
+        self.push(
+            OpKind::Extract,
+            shown,
+            Some(dest),
+            Some((a, nodes)),
+            immediate,
+        )
+    }
+
+    /// Adds extracting the whole archive `file` into the folder `dest` (created when missing).
+    pub fn add_extract_file(&mut self, file: PathBuf, dest: PathBuf, immediate: bool) -> u64 {
+        self.push(OpKind::Extract, vec![file], Some(dest), None, immediate)
+    }
+
+    /// Drops a finished (failed) job without reporting it - e.g. to ask for a password and run it again.
+    pub fn remove(&mut self, id: u64) {
+        self.jobs
+            .retain(|j| j.id != id || j.state == JobState::Running);
+    }
+
+    /// Adds packing `sources` into the new archive file `dest`.
+    pub fn add_pack(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        opts: crate::archive::pack::PackOptions,
+        immediate: bool,
+    ) -> u64 {
+        let id = self.push(OpKind::Pack, sources, Some(dest), None, false);
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+            j.pack = Some(opts);
+            j.immediate = immediate;
+        }
+        if immediate {
+            self.start(id);
+        }
+        id
+    }
+
+    fn push(
+        &mut self,
+        kind: OpKind,
+        sources: Vec<PathBuf>,
+        dest: Option<PathBuf>,
+        extract: Option<(Arc<Archive>, Vec<usize>)>,
+        immediate: bool,
+    ) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.jobs.push(Job {
@@ -97,6 +165,8 @@ impl Queue {
             kind,
             sources,
             dest,
+            extract,
+            pack: None,
             immediate,
             state: JobState::Queued,
             progress: None,
@@ -119,12 +189,19 @@ impl Queue {
         else {
             return;
         };
-        j.progress = Some(ops::spawn(
-            j.kind,
-            j.sources.clone(),
-            j.dest.clone(),
-            Policy::Ask,
-        ));
+        let p = Arc::new(Progress::new(Policy::Ask));
+        j.progress = Some(match (&j.extract, &j.pack, &j.dest) {
+            (Some((a, nodes)), _, Some(dest)) => {
+                crate::archive::extract::spawn(a.clone(), nodes.clone(), dest.clone(), p)
+            }
+            (_, Some(o), Some(dest)) => {
+                crate::archive::pack::spawn(j.sources.clone(), dest.clone(), o.clone(), p)
+            }
+            (None, None, Some(dest)) if j.kind == OpKind::Extract && j.sources.len() == 1 => {
+                crate::archive::extract::spawn_file(j.sources[0].clone(), dest.clone(), p)
+            }
+            _ => ops::spawn_with(p, j.kind, j.sources.clone(), j.dest.clone()),
+        });
         j.state = JobState::Running;
         j.sample = Some((Instant::now(), 0));
     }
@@ -382,6 +459,77 @@ mod tests {
         q.toggle_pause(id);
         assert!(!q.get(id).unwrap().paused());
         pump(&mut q, |q| q.jobs.is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn extraction_runs_as_a_job_and_checks_the_archive_is_unchanged() {
+        use crate::archive::{testdata, Archive};
+        let d = testdata::tmp("q_extract");
+        let z = d.join("b.zip");
+        testdata::write_zip(&z, &[("docs/a.txt", b"aa"), ("top.txt", b"t")]);
+        let a = Arc::new(Archive::open(&z).unwrap());
+        let docs = a.index.lookup("docs").unwrap();
+        // into a folder that does not exist yet: it is created
+        let mut q = Queue::default();
+        let id = q.add_extract(a.clone(), vec![docs], d.join("new/out"), true);
+        assert_eq!(
+            q.jobs[0].sources,
+            [z.join("docs")],
+            "the queue shows where the entries come from"
+        );
+        let f = pump(&mut q, |q| q.jobs.is_empty());
+        assert_eq!(
+            (f[0].id, f[0].kind, f[0].failed),
+            (id, OpKind::Extract, false)
+        );
+        assert_eq!(fs::read(d.join("new/out/docs/a.txt")).unwrap(), b"aa");
+        // the archive changed after it was opened: its index no longer fits - nothing is written
+        std::thread::sleep(Duration::from_millis(20));
+        testdata::write_zip(&z, &[("other.txt", b"something else")]);
+        let top = a.index.lookup("top.txt").unwrap();
+        q.add_extract(a, vec![top], d.join("out2"), true);
+        pump(&mut q, |q| {
+            q.jobs.iter().all(|j| j.state == JobState::Failed)
+        });
+        assert!(q.jobs[0].errors[0].contains("changed since it was opened"));
+        assert!(!d.join("out2/top.txt").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_whole_archive_file_is_extracted_and_a_missing_password_stops_it_first() {
+        use crate::archive::{set_password, testdata, PASSWORD_REQUIRED};
+        let d = testdata::tmp("q_extract_file");
+        let z = d.join("all.zip");
+        testdata::write_zip(&z, &[("docs/a.txt", b"aa"), ("top.txt", b"t")]);
+        let mut q = Queue::default();
+        q.add_extract_file(z.clone(), d.join("all"), true);
+        let f = pump(&mut q, |q| q.jobs.is_empty());
+        assert_eq!((f[0].kind, f[0].failed), (OpKind::Extract, false));
+        assert_eq!(fs::read(d.join("all/docs/a.txt")).unwrap(), b"aa");
+        assert_eq!(fs::read(d.join("all/top.txt")).unwrap(), b"t");
+
+        // encrypted and no password known: nothing is written, the error says why (the app then asks)
+        let e = d.join("secret.zip");
+        testdata::write_zip_aes(&e, "pw", &[("s.txt", b"secret")]);
+        let id = q.add_extract_file(e.clone(), d.join("secret"), true);
+        pump(&mut q, |q| {
+            q.jobs.iter().all(|j| j.state == JobState::Failed)
+        });
+        assert!(
+            q.jobs[0].errors[0].contains(PASSWORD_REQUIRED),
+            "{:?}",
+            q.jobs[0].errors
+        );
+        assert!(!d.join("secret/s.txt").exists());
+        q.remove(id);
+        assert!(q.jobs.is_empty());
+        // with it, the same job goes through
+        set_password(&e, "pw".into());
+        q.add_extract_file(e, d.join("secret"), true);
+        pump(&mut q, |q| q.jobs.is_empty());
+        assert_eq!(fs::read(d.join("secret/s.txt")).unwrap(), b"secret");
         let _ = fs::remove_dir_all(&d);
     }
 }

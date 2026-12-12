@@ -16,8 +16,49 @@ impl App {
 
     pub(super) fn poll_queue(&mut self) {
         let finished = self.queue.tick();
+        // a password that turned out wrong is forgotten: the next try asks again
+        for j in self
+            .queue
+            .jobs
+            .iter()
+            .filter(|j| j.state == JobState::Failed)
+        {
+            if let Some((a, _)) = &j.extract {
+                if j.errors
+                    .iter()
+                    .any(|e| e.contains(wincom_core::archive::WRONG_PASSWORD))
+                {
+                    wincom_core::archive::forget_password(&a.path);
+                }
+            }
+        }
         if !finished.is_empty() {
             self.reload_all();
+        }
+        // "Extract archive" stopped for want of a (right) password: ask for it and run it again
+        if self.modal.is_none() {
+            use wincom_core::archive::{PASSWORD_REQUIRED, WRONG_PASSWORD};
+            let retry = self.queue.jobs.iter().find_map(|j| {
+                let whole = j.kind == OpKind::Extract && j.extract.is_none();
+                let wrong = j.errors.iter().any(|e| e.contains(WRONG_PASSWORD));
+                let missing = j.errors.iter().any(|e| e.contains(PASSWORD_REQUIRED));
+                if !(whole && j.state == JobState::Failed && (wrong || missing)) {
+                    return None;
+                }
+                Some((j.id, j.sources[0].clone(), j.dest.clone()?, wrong))
+            });
+            if let Some((id, file, dest, wrong)) = retry {
+                self.queue.remove(id);
+                if wrong {
+                    wincom_core::archive::forget_password(&file);
+                }
+                // whatever was extracted before the wrong password showed is kept; the retry asks about it
+                self.ask_password(
+                    &file,
+                    archive_ui::Retry::ExtractFile(file.clone(), dest),
+                    wrong,
+                );
+            }
         }
         // report problems once (when no other dialog is open), then forget those jobs
         if self.modal.is_none() && self.queue.jobs.iter().any(|j| j.state == JobState::Failed) {
@@ -63,6 +104,8 @@ impl App {
             OpKind::Move => "Move",
             OpKind::Trash => "Trash",
             OpKind::DeletePermanent => "Delete",
+            OpKind::Extract => "Extract",
+            OpKind::Pack => "Pack",
         };
         format!("{verb} {what}{to}")
     }

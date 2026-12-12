@@ -31,6 +31,10 @@ the active panel. These are also bindable as `settings`, `reload_settings` and `
     `"terminal_open": ["ghostty", "--working-directory={dir}"]`, `"terminal_run": ["ghostty", "-e", "sh", "-c", "{cmd}"]`
   - `confirm_delete` - ask before moving to trash or deleting (default true)
   - `hotlist` - directories for Ctrl+D
+  - `toolbar` - the icon bar under the menu, left to right: action names (as in `keys`), `"drives"` for the drives
+    menu, `"|"` for a separator; `[]` hides it. Default:
+    `["drives", "hotlist", "refresh", "|", "pack", "extract_archive", "|", "search", "multi_rename", "terminal", "|", "operations"]`.
+    Unknown names are reported at startup and left out.
   - `keys` - `"Ctrl+F5": "sort_date"`; empty string unbinds a default (e.g. `"Alt+F4": ""`)
   - `buttons` - bottom button bar
 - `themes/dark.json`, `themes/light.json` - colors (`#rrggbb`) and fonts (family name resolved via fontconfig).
@@ -40,7 +44,7 @@ the active panel. These are also bindable as `settings`, `reload_settings` and `
 ## Default keys (Total Commander / Double Commander)
 F2/Shift+F6 rename, F3 view, F4 edit, F5 copy, F6 move, F7 mkdir, F8/Del trash, Shift+F8/Shift+Del delete permanently,
 Tab switch panel, Insert/Space select, Shift+Up/Down select while moving, Ctrl+A select all, Ctrl+Shift+A unselect,
-Backspace / Ctrl+PgUp parent, Ctrl+\ root, Ctrl+T/W/Tab/Shift+Tab tabs, Ctrl+F3..F6 sort (name/ext/date/size),
+Backspace / Ctrl+PgUp parent, Ctrl+PgDn open as archive, Ctrl+\ root, Ctrl+T/W/Tab/Shift+Tab tabs, Ctrl+F3..F6 sort (name/ext/date/size),
 Ctrl+S quick search, Ctrl+L edit path (also F2 on `..`), Ctrl+D hotlist, Ctrl+R refresh, Ctrl+. hidden files, Ctrl+U swap panels,
 Alt+Left target=source, Ctrl+Shift+T terminal,
 Ctrl+Shift+Q operations queue, Ctrl+Shift+F5 symbolic link, Ctrl+Shift+H checksums, Alt+Enter properties, Alt+F7 find, Ctrl+M multi-rename, Alt+Shift+Enter calculate folder sizes, `+` `-` `*` select by mask / invert,
@@ -80,7 +84,9 @@ owner:group, exact size and modification time. Turn it off with `"status_bar": f
 - **Right-click a file**: Open, Open with, View, Edit, Copy/Move/Rename/Delete, New folder, Copy path, Checksums, Properties.
 - **Right-click a column header**: choose columns, exact sizes, reset widths. **Double-click a header border**: reset that column.
 - **Drag the gap between the panels**: resize them; **double-click it**: back to 50/50.
-- **Click a header title**: sort (click again to reverse). **Click the drive bar** (Home, mounted drives): open it in that panel.
+- **Click a header title**: sort (click again to reverse). **Toolbar** (under the menu): icon buttons
+  for the active panel - hover one for its name and shortcut. The first one is the **drives menu** (Home, `/`, mounted
+  drives with free space). The operations button shows how many operations are running or waiting.
 - **`/` `~` `<` / `>` buttons** (right end of the free-space line, as in Double Commander): go to the root folder, the home
   folder, or show the other panel's folder in this panel.
 - **Click the path bar** or press F2 on `..` / Ctrl+L: edit the path. **Click a tab**: switch; `Ctrl+T` / `Ctrl+W` open / close tabs.
@@ -93,11 +99,52 @@ Opens in its own window; reads the file on demand, so any size opens instantly. 
   Left/Right for horizontal scroll (no-wrap), `Esc` / `Q` / `F3` / `F10` close (Esc first closes the find / go-to bar).
 - **Find** (`Ctrl+F` or `F7`): `Enter` = next, `Shift+Enter` = previous, wraps around, "Match case" (otherwise ASCII case is ignored); the match is highlighted.
   In hex mode type hex bytes (`65 6e 74`) or text.
+- **Select & copy**: drag with the mouse to select (Shift+click extends, dragging past the top/bottom edge scrolls), `Ctrl+A` selects all;
+  `Ctrl+C` or right-click → "Copy to clipboard" copies it (at most 64 MiB). In hex mode a selection made in the hex column copies
+  as hex bytes (`41 0A FF`), one made in the ASCII column as the characters shown.
 - **Go to** (`Ctrl+G`): a line number, a byte offset (decimal or `0x1F40`) or a percentage.
 - **Encoding** (menu, or `E` = next): auto-detected (UTF-8, UTF-16 with BOM, else Latin-1) and switchable to UTF-8, UTF-16 LE/BE, ISO-8859-1/2/15,
   Windows-1250/1251/1252, KOI8-R. The current one is shown in the status bar. Files with NUL bytes open in hex.
 - **Follow** (`F`, View menu): like `tail -f` - stays at the end while the file grows; scrolling up stops it. Handles truncated / rotated files.
 Set `"internal_viewer": false` in config.json to use the external `viewer` command instead.
+
+## Archives
+ZIP, 7z, tar (plain, `.gz`, `.bz2`, `.xz`, `.zst`) and RAR open like folders: **Enter** on `backup.zip` / `logs.tar.xz` / `x.7z`
+goes inside, `..` at the top comes back out with the cursor on the archive. Files that are ZIP inside but are documents
+(`.docx`, `.odt`, `.epub`, `.jar`, ...) still open in their application with Enter; **Ctrl+PgDn** (Commands -> Open as
+archive) opens any of them as an archive. The format is recognised by the file's content, not its name.
+- The path bar shows `/data/backup.zip/docs`; typing such a path, or passing it on the command line, opens it, and tabs
+  inside archives are restored at the next start.
+- **F5 inside an archive extracts** the selection (or the entry under the cursor) into the other panel's folder;
+  typing a folder that does not exist yet creates it. It is a normal operation: progress, pause, cancel, "Add to
+  queue (F2)", and the same questions as copy when files or folders already exist.
+- Extraction is careful with untrusted archives: nothing is written outside the target folder (`../` paths are left
+  out, symlinks pointing outside it are not created and are reported), an entry larger than it claims is stopped,
+  a damaged entry leaves no half-written file, and setuid/setgid bits are dropped.
+- **F3 / F4 / Enter on a file inside an archive** extract it to a private temporary folder (`$XDG_RUNTIME_DIR`, or
+  the cache folder for big files) and view / edit / open that copy. The copy is read-only - changes are not saved
+  back into the archive - and is removed when wincom exits.
+- Archives are read-only: commands that would change them (F6, F7, F8, rename, ...) say so. An archive inside an
+  archive cannot be opened as a folder yet (extract it with F5).
+- **Extract archive** (toolbar, Commands menu, or bind `extract_archive`): with the cursor on an archive file, extracts
+  all of it into a folder named after it (`backup.tar.gz` -> `backup/`) in the other panel; the path can be changed.
+  Inside an archive it works like F5. A password-protected archive asks for the password (again, when it was wrong).
+- **Creating archives:** select files and folders, then **Shift+F5** (Commands -> Create archive...). Formats:
+  **ZIP** (opens everywhere), **7z** (smallest) and **tar.gz** (keeps Linux permissions and owners); compression
+  level 1-9; ZIP and 7z can be protected with a password (AES-256; 7z can hide the file names too). It runs as a
+  normal operation (progress, cancel, "Add to queue (F2)"); the archive appears only when it is complete, and an
+  existing name gets the usual question. Folders are packed with everything in them, symlinks as links, empty
+  folders kept. (Alt+F5, Total Commander's key, is taken by Cinnamon / GNOME for "unmaximize"; bind it in
+  config.json if your desktop leaves it free.)
+- **RAR** is read through 7-Zip: it needs the `7zz` or `7z` command with RAR support installed (for example the
+  `7zip` package; the old `p7zip` needs its RAR plugin). Without it, opening a RAR says so - everything else works
+  as before. Extracting from a RAR first unpacks the chosen entries into a private temporary folder, so it briefly
+  needs their size twice.
+- **Password-protected archives** (ZIP: ZipCrypto and AES; 7z: AES, also with an encrypted file list; RAR): wincom asks
+  for the password when it is needed and keeps it in memory for that archive until it exits - it is never saved.
+  A wrong password is reported (and asked again next time); it never leaves a garbage file.
+- A big archive (especially a compressed tar, which has to be decompressed to be listed) loads in the background.
+- Normal folders are not slowed down: nothing is read from an archive until you open it.
 
 ## More features
 - **Select by mask** (`+` / `-`, or Mark menu): `*.jpg;*.png`, `?`, `| exclusions`. `*` inverts.

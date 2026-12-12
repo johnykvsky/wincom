@@ -82,6 +82,8 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
             fonts.families.get_mut(&key).unwrap().insert(0, name.into());
         }
     }
+    // toolbar icons (a fallback font: icons can also sit in ordinary text)
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     ctx.set_fonts(fonts);
 
     let mut v = if t.dark {

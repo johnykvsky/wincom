@@ -44,6 +44,29 @@ pub struct Config {
     /// key combo -> action name. Empty string unbinds a default key.
     pub keys: BTreeMap<String, String>,
     pub buttons: Vec<ButtonCfg>,
+    /// The toolbar under the menu, left to right: action names (as in "keys"), "drives" for the drives
+    /// menu, "|" for a separator. An empty list hides the toolbar.
+    pub toolbar: Vec<String>,
+}
+
+/// The default toolbar.
+pub fn default_toolbar() -> Vec<String> {
+    [
+        "drives",
+        "hotlist",
+        "refresh",
+        "|",
+        "pack",
+        "extract_archive",
+        "|",
+        "search",
+        "multi_rename",
+        "terminal",
+        "|",
+        "operations",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 fn b(l: &str, a: &str) -> ButtonCfg {
@@ -81,6 +104,7 @@ pub fn default_keys() -> BTreeMap<String, String> {
         ("Enter", "open"),
         ("Backspace", "parent"),
         ("Ctrl+PageUp", "parent"),
+        ("Ctrl+PageDown", "open_archive"),
         ("Ctrl+Backslash", "root"),
         ("Ctrl+A", "select_all"),
         ("Ctrl+Shift+A", "unselect_all"),
@@ -100,6 +124,8 @@ pub fn default_keys() -> BTreeMap<String, String> {
         ("Ctrl+L", "edit_path"),
         ("Alt+Enter", "properties"),
         ("Alt+F7", "search"),
+        // not Alt+F5 (Total Commander's key): Cinnamon, GNOME and others take it for "unmaximize window"
+        ("Shift+F5", "pack"),
         ("Ctrl+M", "multi_rename"),
         ("Alt+Shift+Enter", "calc_sizes"),
         ("Ctrl+D", "hotlist"),
@@ -139,6 +165,7 @@ impl Default for Config {
                 b("F8 Delete", "delete"),
                 b("F10 Exit", "quit"),
             ],
+            toolbar: default_toolbar(),
         }
     }
 }
@@ -591,6 +618,13 @@ mod tests {
         let c = Config::reload_from(&p).unwrap();
         assert!(c.show_hidden);
         assert_eq!(c.hotlist, ["/x"]);
+        assert_eq!(
+            c.toolbar,
+            default_toolbar(),
+            "a config without \"toolbar\" gets the default"
+        );
+        let c = Config::parse("{ \"toolbar\": [] }").unwrap();
+        assert!(c.toolbar.is_empty(), "an empty list hides the toolbar");
         let _ = std::fs::remove_dir_all(&d);
     }
 
