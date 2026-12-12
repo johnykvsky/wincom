@@ -3,6 +3,8 @@ use super::*;
 
 pub(super) enum InputKind {
     Copy(Vec<PathBuf>),
+    /// copy one file or folder into its own folder under another name
+    CopyHere(PathBuf),
     Move(Vec<PathBuf>),
     /// entries (index nodes) of an archive shown in the active tab
     Extract(Arc<wincom_core::archive::Archive>, Vec<usize>),
@@ -11,6 +13,7 @@ pub(super) enum InputKind {
     /// the password of an archive, and what to do once it is known
     Password(PathBuf, archive_ui::Retry),
     MkDir,
+    NewFile,
     /// the file, and the text the dialog started with (its name, possibly not exactly displayable)
     Rename(PathBuf, String),
     SelectMask(bool),
@@ -23,6 +26,7 @@ impl InputKind {
         matches!(
             self,
             InputKind::Copy(_)
+                | InputKind::CopyHere(_)
                 | InputKind::Move(_)
                 | InputKind::Extract(..)
                 | InputKind::ExtractFile(_)
@@ -50,7 +54,7 @@ pub(super) enum Modal {
     },
     Hotlist,
     About,
-    /// "Create archive" (Shift+F5)
+    /// "Create archive" (Alt+F5)
     Pack(Box<archive_ui::PackDialog>),
 }
 
@@ -89,7 +93,8 @@ impl App {
                         .show(ui);
                     if *first {
                         out.response.request_focus();
-                        let end = if matches!(kind, InputKind::Rename(..)) {
+                        let end = if matches!(kind, InputKind::Rename(..) | InputKind::CopyHere(_))
+                        {
                             text.rfind('.').filter(|&i| i > 0).unwrap_or(text.len())
                         } else {
                             text.len()
@@ -212,6 +217,15 @@ impl App {
                 let d = expand(&text, &other);
                 self.start_op(OpKind::Copy, src, Some(d), !queued);
             }
+            InputKind::CopyHere(src) => {
+                // a relative name is relative to the file's own folder, not the other panel
+                let Some(dir) = src.parent() else { return };
+                let d = expand(&text, dir);
+                if d == src {
+                    return self.msg("Copy", "Give the copy a different name.".into());
+                }
+                self.start_op(OpKind::Copy, vec![src], Some(d), !queued);
+            }
             InputKind::Move(src) => {
                 let d = expand(&text, &other);
                 self.start_op(OpKind::Move, src, Some(d), !queued);
@@ -260,6 +274,34 @@ impl App {
                         self.tab().reload(h, Some(first));
                     }
                     Err(e) => self.msg("Error", e.to_string()),
+                }
+            }
+            InputKind::NewFile => {
+                let Some(cwd) = self.fs_cwd() else { return };
+                let p = cwd.join(text.trim());
+                if p.is_dir() {
+                    return self.msg("Error", format!("{} is a folder", p.display()));
+                }
+                // an existing file is just opened; a new one is created empty first, so any editor can open it
+                if !wincom_core::fsx::exists(&p) {
+                    if let Err(e) = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&p)
+                    {
+                        return self.msg("Error", format!("{}: {e}", p.display()));
+                    }
+                }
+                let name = (p.parent() == Some(cwd.as_path()))
+                    .then(|| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .flatten();
+                self.reload_all();
+                if name.is_some() {
+                    self.tab().reload(h, name);
+                }
+                let editor = self.cfg.editor.clone();
+                if let Err(e) = self.run_tool(&editor, &p) {
+                    self.msg("Error", e.to_string());
                 }
             }
             InputKind::Rename(from, original) => {

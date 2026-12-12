@@ -23,6 +23,8 @@ pub(super) enum Retry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OpenHow {
     View,
+    /// the external `viewer`, whatever `internal_viewer` says
+    ViewExternal,
     Edit,
     Open,
 }
@@ -178,7 +180,7 @@ impl App {
                 self.open_viewer(f.to_path_buf());
                 Ok(())
             }
-            OpenHow::View => {
+            OpenHow::View | OpenHow::ViewExternal => {
                 let tool = self.cfg.viewer.clone();
                 self.run_tool(&tool, f)
             }
@@ -262,7 +264,7 @@ impl App {
     }
 }
 
-/// The "Create archive" dialog (Shift+F5).
+/// The "Create archive" dialog (Alt+F5).
 pub(super) struct PackDialog {
     sources: Vec<PathBuf>,
     /// what is packed, for the label
@@ -279,7 +281,7 @@ pub(super) struct PackDialog {
 }
 
 impl App {
-    /// Shift+F5: pack the selection (or the entry under the cursor) into a new archive, by default in the
+    /// Alt+F5: pack the selection (or the entry under the cursor) into a new archive, by default in the
     /// other panel's folder.
     pub(super) fn pack_dialog(&mut self) {
         let Some(cwd) = self.fs_cwd() else {

@@ -328,3 +328,52 @@ fn extract_picks_the_selected_archive_entries() {
     assert_eq!(a.index.path_of(n), "top.txt");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Alt+Left / Alt+Right: back and forward through the folders a tab showed, with the cursor where it was.
+#[test]
+fn folder_history_goes_back_and_forward() {
+    let d = tmp("hist");
+    std::fs::create_dir_all(d.join("a/b")).unwrap();
+    std::fs::write(d.join("x"), "").unwrap();
+    let mut t = loaded(&d);
+    let wait = |t: &mut panel::Tab| {
+        while t.loading.is_some() {
+            t.poll_load(true);
+        }
+    };
+    let name = |t: &panel::Tab| t.current().map(|e| e.name.clone());
+    assert!(!t.history(true, true), "nothing to go back to yet");
+    at(&mut t, "a");
+    t.navigate(d.join("a").into(), None, true);
+    wait(&mut t);
+    t.navigate(d.join("a/b").into(), None, true);
+    wait(&mut t);
+    assert!(t.history(true, true));
+    wait(&mut t);
+    assert_eq!(t.loc, d.join("a").into());
+    assert!(t.history(true, true));
+    wait(&mut t);
+    assert_eq!(t.loc, d.clone().into());
+    assert_eq!(
+        name(&t).as_deref(),
+        Some("a"),
+        "cursor back on the folder it entered"
+    );
+    assert!(!t.history(true, true));
+    assert!(t.history(false, true));
+    wait(&mut t);
+    assert_eq!(t.loc, d.join("a").into());
+    // going somewhere new drops the forward history
+    t.navigate(d.clone().into(), None, true);
+    wait(&mut t);
+    assert!(!t.history(false, true));
+    // a folder that is gone is skipped
+    std::fs::remove_dir_all(d.join("a")).unwrap();
+    assert!(t.history(true, true));
+    assert_eq!(
+        t.loc,
+        d.clone().into(),
+        "removed a/ skipped, landed on the folder before it"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

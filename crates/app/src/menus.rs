@@ -29,8 +29,16 @@ impl App {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 item(ui, &mut pick, "View", Action::View);
+                item(
+                    ui,
+                    &mut pick,
+                    "View with external viewer",
+                    Action::ViewExternal,
+                );
                 item(ui, &mut pick, "Edit", Action::Edit);
+                item(ui, &mut pick, "New file...", Action::NewFile);
                 item(ui, &mut pick, "Copy...", Action::Copy);
+                item(ui, &mut pick, "Copy here as...", Action::CopyHere);
                 item(ui, &mut pick, "Move...", Action::Move);
                 item(ui, &mut pick, "Rename...", Action::Rename);
                 item(ui, &mut pick, "Multi-rename...", Action::MultiRename);
@@ -106,13 +114,40 @@ impl App {
                 item(ui, &mut pick, "Light theme", Action::ThemeLight);
             });
             ui.menu_button("Go", |ui| {
+                item(ui, &mut pick, "Back", Action::HistoryBack);
+                item(ui, &mut pick, "Forward", Action::HistoryForward);
                 item(ui, &mut pick, "Parent directory", Action::Parent);
                 item(ui, &mut pick, "Home", Action::HomeDir);
                 item(ui, &mut pick, "Root", Action::Root);
                 item(ui, &mut pick, "Hotlist...", Action::Hotlist);
                 ui.separator();
                 item(ui, &mut pick, "New tab", Action::NewTab);
+                item(
+                    ui,
+                    &mut pick,
+                    "Open folder in new tab",
+                    Action::OpenInNewTab,
+                );
+                item(
+                    ui,
+                    &mut pick,
+                    "Open folder in new tab, other panel",
+                    Action::OpenInOtherNewTab,
+                );
                 item(ui, &mut pick, "Close tab", Action::CloseTab);
+                ui.separator();
+                item(
+                    ui,
+                    &mut pick,
+                    "Open folder in left panel",
+                    Action::OpenInLeft,
+                );
+                item(
+                    ui,
+                    &mut pick,
+                    "Open folder in right panel",
+                    Action::OpenInRight,
+                );
             });
             ui.menu_button("Tools", |ui| {
                 item(ui, &mut pick, "Open terminal here", Action::Terminal);
@@ -137,6 +172,24 @@ impl App {
             });
         });
         pick
+    }
+
+    /// Opens the right-click menu of entry `row` of panel `panel` at `pos`; nothing for `..` or entries
+    /// that are not on disk (the menu's commands work on a file on disk).
+    pub(super) fn open_ctx_menu(&mut self, panel: usize, row: usize, pos: egui::Pos2) {
+        let t = self.panels[panel].tab();
+        self.ctx_menu = t
+            .entries
+            .get(row)
+            .filter(|x| !x.is_parent)
+            .and_then(|x| Some((t.loc.entry_path(x)?, x.is_dir)))
+            .map(|(path, is_dir)| CtxMenu {
+                pos,
+                path,
+                is_dir,
+                apps: None,
+                fresh: true,
+            });
     }
 
     pub(super) fn show_context_menu(&mut self, ctx: &egui::Context) {
@@ -202,11 +255,13 @@ impl App {
                     }
                     ui.separator();
                     item(ui, "Copy...", Action::Copy);
+                    item(ui, "Copy here as...", Action::CopyHere);
                     item(ui, "Move...", Action::Move);
                     item(ui, "Rename", Action::Rename);
                     item(ui, "Delete", Action::Delete);
                     ui.separator();
                     item(ui, "New folder", Action::MkDir);
+                    item(ui, "New file", Action::NewFile);
                     if ui
                         .add_sized(
                             [ui.available_width(), 0.0],

@@ -940,20 +940,7 @@ impl eframe::App for App {
                 self.quick = None;
             }
             if let Some((row, pos)) = e.context {
-                let t = self.panels[i].tab();
-                // the menu's commands work on a file on disk
-                self.ctx_menu = t
-                    .entries
-                    .get(row)
-                    .filter(|x| !x.is_parent)
-                    .and_then(|x| Some((t.loc.entry_path(x)?, x.is_dir)))
-                    .map(|(path, is_dir)| CtxMenu {
-                        pos,
-                        path,
-                        is_dir,
-                        apps: None,
-                        fresh: true,
-                    });
+                self.open_ctx_menu(i, row, pos);
             }
             if let Some(t) = e.tab_click {
                 self.panels[i].active = t;

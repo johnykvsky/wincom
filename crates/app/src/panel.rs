@@ -75,7 +75,15 @@ pub struct Tab {
     stale: bool,
     /// the archive this tab shows (kept while it shows it: the archive cache never drops it meanwhile)
     pub archive: Option<Arc<wincom_core::archive::Archive>>,
+    /// folders visited before / after (Alt+Left / Alt+Right), with the entry the cursor was on
+    back: Vec<(Location, String)>,
+    forward: Vec<(Location, String)>,
+    /// where a menu opened from the keyboard (Shift+F10) appears: below the cursor row, set while drawing
+    pub menu_anchor: Option<egui::Pos2>,
 }
+
+/// How many folders back / forward a tab remembers.
+const HISTORY_MAX: usize = 100;
 
 /// How long the UI waits for a folder before showing "Loading...".
 pub const QUICK_LOAD: Duration = Duration::from_millis(30);
@@ -109,6 +117,9 @@ impl Tab {
             loading: None,
             stale: false,
             archive: None,
+            back: vec![],
+            forward: vec![],
+            menu_anchor: None,
         };
         t.reload(show_hidden, None);
         t
@@ -326,6 +337,51 @@ impl Tab {
     }
 
     pub fn navigate(&mut self, loc: Location, select: Option<String>, show_hidden: bool) {
+        if loc != self.loc {
+            let here = self.here();
+            self.back.push(here);
+            if self.back.len() > HISTORY_MAX {
+                self.back.remove(0);
+            }
+            self.forward.clear();
+        }
+        self.show(loc, select, show_hidden);
+    }
+
+    /// The folder and the entry under the cursor, as history remembers them.
+    fn here(&self) -> (Location, String) {
+        let name = self.current().map(|e| e.name.clone()).unwrap_or_default();
+        (self.loc.clone(), name)
+    }
+
+    /// Goes one step back (`back = true`) or forward in the folder history, skipping folders that are gone.
+    /// Returns false when there is nowhere to go.
+    pub fn history(&mut self, back: bool, show_hidden: bool) -> bool {
+        loop {
+            let from = if back {
+                &mut self.back
+            } else {
+                &mut self.forward
+            };
+            let Some((loc, name)) = from.pop() else {
+                return false;
+            };
+            if !loc.exists() {
+                continue;
+            }
+            let here = self.here();
+            if back {
+                self.forward.push(here);
+            } else {
+                self.back.push(here);
+            }
+            self.show(loc, Some(name), show_hidden);
+            return true;
+        }
+    }
+
+    /// Shows `loc` without touching the history.
+    fn show(&mut self, loc: Location, select: Option<String>, show_hidden: bool) {
         for j in self.size_jobs.values() {
             j.cancel.store(true, Relaxed);
         }
@@ -1038,6 +1094,8 @@ fn list(
     }
     let (mut clicked, mut dbl, mut ctrl_click) = (None, None, None);
     let mut context: Option<(usize, egui::Pos2)> = None;
+    // the top of the list, unless the cursor row is drawn (it then sets its own place)
+    tab.menu_anchor = Some(ui.cursor().left_top() + Vec2::new(row_h * 2.0, row_h));
     let out = egui::Frame::new().fill(pal.list_bg).show(ui, |ui| {
         ui.set_min_height(list_h);
         sa.show_rows(ui, row_h, n, |ui, range| {
@@ -1048,6 +1106,7 @@ fn list(
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
                 let mut fg = pal.text;
                 if i == tab.cursor {
+                    tab.menu_anchor = Some(rect.left_bottom() + Vec2::new(row_h * 2.0, 0.0));
                     let (cb, ct) = if c.active {
                         (pal.cursor_bg, pal.cursor_text)
                     } else {

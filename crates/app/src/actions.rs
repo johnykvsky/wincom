@@ -39,6 +39,44 @@ impl App {
                 }
             }
             Action::Root => self.go("/".into(), None),
+            Action::HistoryBack | Action::HistoryForward => {
+                self.quick = None;
+                self.tab().history(a == Action::HistoryBack, h);
+            }
+            Action::OpenInLeft | Action::OpenInRight => {
+                let target = usize::from(a == Action::OpenInRight);
+                let (loc, select) = self.cursor_folder();
+                if target == self.active {
+                    if loc != self.tab().loc {
+                        self.go_to(loc, select);
+                    }
+                } else {
+                    let t = self.panels[target].tab();
+                    if loc != t.loc {
+                        t.navigate(loc, select, h);
+                    }
+                }
+            }
+            Action::OpenInNewTab | Action::OpenInOtherNewTab => {
+                let (loc, select) = self.cursor_folder();
+                let pi = if a == Action::OpenInNewTab {
+                    self.active
+                } else {
+                    1 - self.active
+                };
+                let pn = &mut self.panels[pi];
+                let mut t = Tab::new(loc, h, pn.sort());
+                if let Some(s) = select {
+                    t.reload(h, Some(s));
+                }
+                pn.tabs.push(t);
+                pn.active = pn.tabs.len() - 1;
+            }
+            Action::ContextMenu => {
+                let t = self.tab();
+                let (row, pos) = (t.cursor, t.menu_anchor.unwrap_or_default());
+                self.open_ctx_menu(self.active, row, pos);
+            }
             Action::HomeDir => {
                 if let Some(d) = dirs::home_dir() {
                     self.go(d, None)
@@ -232,8 +270,8 @@ impl App {
             Action::ThemeLight => self.set_theme("light"),
             Action::ThemeDark => self.set_theme("dark"),
             Action::About => self.modal = Some(Modal::About),
-            Action::View | Action::Edit => {
-                let tool = if a == Action::View {
+            Action::View | Action::ViewExternal | Action::Edit => {
+                let tool = if a != Action::Edit {
                     self.cfg.viewer.clone()
                 } else {
                     self.cfg.editor.clone()
@@ -242,10 +280,10 @@ impl App {
                     return;
                 }
                 let Some(path) = self.tab().current_path() else {
-                    return self.open_in_archive(if a == Action::View {
-                        OpenHow::View
-                    } else {
-                        OpenHow::Edit
+                    return self.open_in_archive(match a {
+                        Action::View => OpenHow::View,
+                        Action::ViewExternal => OpenHow::ViewExternal,
+                        _ => OpenHow::Edit,
                     });
                 };
                 if a == Action::View && self.cfg.internal_viewer {
@@ -284,6 +322,22 @@ impl App {
                     label: format!("{verb} \"{what}\" to:"),
                     text: dest,
                     kind,
+                    first: true,
+                });
+            }
+            Action::CopyHere => {
+                let Some(e) = self.tab().current().filter(|e| !e.is_parent).cloned() else {
+                    return;
+                };
+                let Some(p) = self.fs_cwd().map(|c| e.path_in(&c)) else {
+                    return;
+                };
+                let text = e.raw.to_string_lossy().into_owned();
+                self.modal = Some(Modal::Input {
+                    title: "Copy".into(),
+                    label: format!("Copy \"{}\" in this folder as:", e.name),
+                    text,
+                    kind: InputKind::CopyHere(p),
                     first: true,
                 });
             }
@@ -348,6 +402,25 @@ impl App {
                     first: true,
                 })
             }
+            Action::NewFile => {
+                if self.fs_cwd().is_none() {
+                    return;
+                }
+                // like Total Commander: start with the name under the cursor, so editing an existing file is one Enter
+                let text = self
+                    .tab()
+                    .current()
+                    .filter(|e| !e.is_dir && !e.is_parent)
+                    .map(|e| e.raw.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.modal = Some(Modal::Input {
+                    title: "Edit new file".into(),
+                    label: "File name (created empty if it does not exist):".into(),
+                    text,
+                    kind: InputKind::NewFile,
+                    first: true,
+                })
+            }
             Action::Rename if self.tab().current().is_some_and(|e| e.is_parent) => {
                 self.action(Action::EditPath)
             }
@@ -398,6 +471,19 @@ impl App {
             }
             Action::Operations => self.ops_window = !self.ops_window,
             Action::Quit => {}
+        }
+    }
+
+    /// Ctrl+Left / Ctrl+Right / Ctrl+Up: the folder under the cursor, or else (a file, `..`) the current
+    /// folder with the cursor on that entry.
+    fn cursor_folder(&mut self) -> (Location, Option<String>) {
+        let t = self.tab();
+        match t.current() {
+            Some(e) if e.is_dir && !e.is_parent => (t.loc.child(e), None),
+            e => (
+                t.loc.clone(),
+                e.filter(|e| !e.is_parent).map(|e| e.name.clone()),
+            ),
         }
     }
 

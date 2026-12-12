@@ -42,11 +42,13 @@ the active panel. These are also bindable as `settings`, `reload_settings` and `
 - `state.json` - last directories/tabs, per-panel columns and sorting, the splitter position (managed automatically, saved on exit).
 
 ## Default keys (Total Commander / Double Commander)
-F2/Shift+F6 rename, F3 view, F4 edit, F5 copy, F6 move, F7 mkdir, F8/Del trash, Shift+F8/Shift+Del delete permanently,
+F2/Shift+F6 rename, F3 view, Alt+F3 external viewer, F4 edit, Shift+F4 new file (asks for a name, creates it empty, opens the editor), F5 copy, Shift+F5 copy here under a new name, Alt+F5 pack, F6 move, F7 mkdir, F8/Del trash, Shift+F8/Shift+Del delete permanently,
 Tab switch panel, Insert/Space select, Shift+Up/Down select while moving, Ctrl+A select all, Ctrl+Shift+A unselect,
 Backspace / Ctrl+PgUp parent, Ctrl+PgDn open as archive, Ctrl+\ root, Ctrl+T/W/Tab/Shift+Tab tabs, Ctrl+F3..F6 sort (name/ext/date/size),
 Ctrl+S quick search, Ctrl+L edit path (also F2 on `..`), Ctrl+D hotlist, Ctrl+R refresh, Ctrl+. hidden files, Ctrl+U swap panels,
-Alt+Left target=source, Ctrl+Shift+T terminal,
+Alt+Left/Alt+Right back/forward in the tab's folder history, Ctrl+Left/Ctrl+Right show the folder under the cursor (on a file: the current folder) in the left/right panel,
+Ctrl+Up / Ctrl+Shift+Up open the folder under the cursor in a new tab here / in the other panel, Shift+F10 right-click menu of the file under the cursor,
+Alt+F9 extract archive, F9 / Ctrl+Shift+T terminal. "Target = source" (Commands menu, toolbar) has no default key,
 Ctrl+Shift+Q operations queue, Ctrl+Shift+F5 symbolic link, Ctrl+Shift+H checksums, Alt+Enter properties, Alt+F7 find, Ctrl+M multi-rename, Alt+Shift+Enter calculate folder sizes, `+` `-` `*` select by mask / invert,
 F10 quit. Alt+F4 is the window manager's close request, so it minimizes to the tray when the tray is on.
 Typing letters runs quick search (see below).
@@ -129,13 +131,13 @@ archive) opens any of them as an archive. The format is recognised by the file's
 - **Extract archive** (toolbar, Commands menu, or bind `extract_archive`): with the cursor on an archive file, extracts
   all of it into a folder named after it (`backup.tar.gz` -> `backup/`) in the other panel; the path can be changed.
   Inside an archive it works like F5. A password-protected archive asks for the password (again, when it was wrong).
-- **Creating archives:** select files and folders, then **Shift+F5** (Commands -> Create archive...). Formats:
+- **Creating archives:** select files and folders, then **Alt+F5** (Commands -> Create archive...). Formats:
   **ZIP** (opens everywhere), **7z** (smallest) and **tar.gz** (keeps Linux permissions and owners); compression
   level 1-9; ZIP and 7z can be protected with a password (AES-256; 7z can hide the file names too). It runs as a
   normal operation (progress, cancel, "Add to queue (F2)"); the archive appears only when it is complete, and an
   existing name gets the usual question. Folders are packed with everything in them, symlinks as links, empty
-  folders kept. (Alt+F5, Total Commander's key, is taken by Cinnamon / GNOME for "unmaximize"; bind it in
-  config.json if your desktop leaves it free.)
+  folders kept. (Cinnamon / GNOME take Alt+F5 for "unmaximize" by default: free it in the
+  desktop's keyboard settings, or bind `pack` to another key in config.json.)
 - **RAR** is read through 7-Zip: it needs the `7zz` or `7z` command with RAR support installed (for example the
   `7zip` package; the old `p7zip` needs its RAR plugin). Without it, opening a RAR says so - everything else works
   as before. Extracting from a RAR first unpacks the chosen entries into a private temporary folder, so it briefly

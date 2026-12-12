@@ -4,8 +4,14 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
     View,
+    /// view with the external `viewer` even when the built-in viewer is on (Alt+F3)
+    ViewExternal,
     Edit,
+    /// create a file in the current folder and open it in the editor (Shift+F4)
+    NewFile,
     Copy,
+    /// copy the file under the cursor to a new name in the same folder (Shift+F5 in Total Commander)
+    CopyHere,
     Move,
     MkDir,
     Delete,
@@ -32,12 +38,23 @@ pub enum Action {
     Open,
     /// open the file under the cursor as an archive, whatever its name (Ctrl+PgDn)
     OpenArchive,
-    /// pack the selection into a new archive (Shift+F5)
+    /// pack the selection into a new archive (Alt+F5)
     Pack,
     /// extract the archive under the cursor (or, inside an archive, the selection)
     ExtractArchive,
     Parent,
     Root,
+    /// back / forward in the tab's folder history (Alt+Left / Alt+Right)
+    HistoryBack,
+    HistoryForward,
+    /// show the folder under the cursor (or the current folder) in the left / right panel (Ctrl+Left / Ctrl+Right)
+    OpenInLeft,
+    OpenInRight,
+    /// open the folder under the cursor (or the current folder) in a new tab here / in the other panel
+    OpenInNewTab,
+    OpenInOtherNewTab,
+    /// the right-click menu of the entry under the cursor (Shift+F10)
+    ContextMenu,
     HomeDir,
     NewTab,
     CloseTab,
@@ -74,8 +91,11 @@ pub enum Action {
 
 const NAMES: &[(&str, Action)] = &[
     ("view", Action::View),
+    ("view_external", Action::ViewExternal),
     ("edit", Action::Edit),
+    ("new_file", Action::NewFile),
     ("copy", Action::Copy),
+    ("copy_here", Action::CopyHere),
     ("move", Action::Move),
     ("mkdir", Action::MkDir),
     ("delete", Action::Delete),
@@ -105,6 +125,13 @@ const NAMES: &[(&str, Action)] = &[
     ("extract_archive", Action::ExtractArchive),
     ("parent", Action::Parent),
     ("root", Action::Root),
+    ("history_back", Action::HistoryBack),
+    ("history_forward", Action::HistoryForward),
+    ("open_in_left", Action::OpenInLeft),
+    ("open_in_right", Action::OpenInRight),
+    ("open_in_new_tab", Action::OpenInNewTab),
+    ("open_in_other_new_tab", Action::OpenInOtherNewTab),
+    ("context_menu", Action::ContextMenu),
     ("home_dir", Action::HomeDir),
     ("new_tab", Action::NewTab),
     ("close_tab", Action::CloseTab),
