@@ -15,31 +15,9 @@ Layout: `crates/core` (listing, sorting, file operations, watcher, config - no U
 Run `make help` for build targets: `build`, `run`, `test`, `test-fat` (FAT/exFAT tests on loop-mounted images, needs sudo), `check`, `lint`, `fmt`, `clean`, `install`/`uninstall`, `reset-config`.
 
 ## Config (`~/.config/wincom/`)
-**Settings -> Edit settings (config.json)...** opens the file in your `editor`; after saving, **Settings -> Reload settings** applies it
-without a restart (`tray` and `single_instance` still need one). **Settings -> Open settings folder** shows `~/.config/wincom` in
-the active panel. These are also bindable as `settings`, `reload_settings` and `settings_folder`.
-- `config.json` - written with defaults on first run; your keys are merged over the defaults. Options:
-  - `theme` - theme name (`dark` / `light` or your own file in `themes/`)
-  - `show_hidden` - show dotfiles (also Ctrl+. and the Show menu)
-  - `status_bar` - info line under the panels with the current file's type, permissions, owner and date (also Show menu); set `false` to hide it
-  - `single_instance` - a second launch opens tabs in the running window (default true)
-  - `tray` - tray icon; close button minimizes to tray (default true)
-  - `quick_search_letters` - typing letters jumps to matching files (default true)
-  - `internal_viewer`, `viewer`, `editor` - F3 uses the built-in viewer unless disabled; F4 runs `editor` (`{file}` = path, else appended)
-  - `terminal_open` - argv that opens a terminal in a folder, `{dir}` = the folder; `terminal_run` - argv that runs a command in a terminal,
-    `{cmd}` = the command. Empty = autodetect (kitty, alacritty, konsole, ...). Example for ghostty:
-    `"terminal_open": ["ghostty", "--working-directory={dir}"]`, `"terminal_run": ["ghostty", "-e", "sh", "-c", "{cmd}"]`
-  - `confirm_delete` - ask before moving to trash or deleting (default true)
-  - `hotlist` - directories for Ctrl+D
-  - `toolbar` - the icon bar under the menu, left to right: action names (as in `keys`), `"drives"` for the drives
-    menu, `"|"` for a separator; `[]` hides it. Default:
-    `["drives", "hotlist", "refresh", "|", "pack", "extract_archive", "|", "search", "multi_rename", "terminal", "|", "operations"]`.
-    Unknown names are reported at startup and left out.
-  - `keys` - `"Ctrl+F5": "sort_date"`; empty string unbinds a default (e.g. `"Alt+F4": ""`). Defaults and action names: [SHORTCUTS.md](SHORTCUTS.md)
-  - `buttons` - bottom button bar
-- `themes/dark.json`, `themes/light.json` - colors (`#rrggbb`) and fonts (family name resolved via fontconfig).
-  Add your own file and set `"theme"` in config.json.
-- `state.json` - last directories/tabs, per-panel columns and sorting, the splitter position (managed automatically, saved on exit).
+Settings live in `~/.config/wincom/config.json`. **Settings -> Edit settings (config.json)...** opens it in your `editor`, and
+**Settings -> Reload settings** applies it without a restart. Every option (theme, editor/viewer, terminal, toolbar, keys, ...)
+is listed and explained in [SETTINGS.md](SETTINGS.md).
 
 ## Keyboard shortcuts
 All default keys (Total Commander / Double Commander style) are listed in [SHORTCUTS.md](SHORTCUTS.md).
