@@ -35,23 +35,14 @@ the active panel. These are also bindable as `settings`, `reload_settings` and `
     menu, `"|"` for a separator; `[]` hides it. Default:
     `["drives", "hotlist", "refresh", "|", "pack", "extract_archive", "|", "search", "multi_rename", "terminal", "|", "operations"]`.
     Unknown names are reported at startup and left out.
-  - `keys` - `"Ctrl+F5": "sort_date"`; empty string unbinds a default (e.g. `"Alt+F4": ""`)
+  - `keys` - `"Ctrl+F5": "sort_date"`; empty string unbinds a default (e.g. `"Alt+F4": ""`). Defaults and action names: [SHORTCUTS.md](SHORTCUTS.md)
   - `buttons` - bottom button bar
 - `themes/dark.json`, `themes/light.json` - colors (`#rrggbb`) and fonts (family name resolved via fontconfig).
   Add your own file and set `"theme"` in config.json.
 - `state.json` - last directories/tabs, per-panel columns and sorting, the splitter position (managed automatically, saved on exit).
 
-## Default keys (Total Commander / Double Commander)
-F2/Shift+F6 rename, F3 view, Alt+F3 external viewer, F4 edit, Shift+F4 new file (asks for a name, creates it empty, opens the editor), F5 copy, Shift+F5 copy here under a new name, Alt+F5 pack, F6 move, F7 mkdir, F8/Del trash, Shift+F8/Shift+Del delete permanently,
-Tab switch panel, Insert/Space select, Shift+Up/Down select while moving, Ctrl+A select all, Ctrl+Shift+A unselect,
-Backspace / Ctrl+PgUp parent, Ctrl+PgDn open as archive, Ctrl+\ root, Ctrl+T/W/Tab/Shift+Tab tabs, Ctrl+F3..F6 sort (name/ext/date/size),
-Ctrl+S quick search, Ctrl+L edit path (also F2 on `..`), Ctrl+D hotlist, Ctrl+R refresh, Ctrl+. hidden files, Ctrl+U swap panels,
-Alt+Left/Alt+Right back/forward in the tab's folder history, Ctrl+Left/Ctrl+Right show the folder under the cursor (on a file: the current folder) in the left/right panel,
-Ctrl+Up / Ctrl+Shift+Up open the folder under the cursor in a new tab here / in the other panel, Shift+F10 right-click menu of the file under the cursor,
-Alt+F9 extract archive, F9 / Ctrl+Shift+T terminal. "Target = source" (Commands menu, toolbar) has no default key,
-Ctrl+Shift+Q operations queue, Ctrl+Shift+F5 symbolic link, Ctrl+Shift+H checksums, Alt+Enter properties, Alt+F7 find, Ctrl+M multi-rename, Alt+Shift+Enter calculate folder sizes, `+` `-` `*` select by mask / invert,
-F10 quit. Alt+F4 is the window manager's close request, so it minimizes to the tray when the tray is on.
-Typing letters runs quick search (see below).
+## Keyboard shortcuts
+All default keys (Total Commander / Double Commander style) are listed in [SHORTCUTS.md](SHORTCUTS.md).
 
 ## Command-line options and single instance
     wincom [OPTIONS] [PATH]...        -l/--left DIR   -r/--right DIR   --hidden   -V/--version   -h/--help
@@ -97,8 +88,7 @@ owner:group, exact size and modification time. Turn it off with `"status_bar": f
 
 ## Viewer (F3)
 Opens in its own window; reads the file on demand, so any size opens instantly. Text only: no image/audio/video preview.
-- **Keys**: `1` text, `3` hex, `4` word wrap, arrows / PgUp / PgDn / Space / Backspace / Home / End / mouse wheel to scroll,
-  Left/Right for horizontal scroll (no-wrap), `Esc` / `Q` / `F3` / `F10` close (Esc first closes the find / go-to bar).
+- **Keys**: see [SHORTCUTS.md](SHORTCUTS.md#viewer-f3).
 - **Find** (`Ctrl+F` or `F7`): `Enter` = next, `Shift+Enter` = previous, wraps around, "Match case" (otherwise ASCII case is ignored); the match is highlighted.
   In hex mode type hex bytes (`65 6e 74`) or text.
 - **Select & copy**: drag with the mouse to select (Shift+click extends, dragging past the top/bottom edge scrolls), `Ctrl+A` selects all;
