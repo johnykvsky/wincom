@@ -48,6 +48,7 @@ settings, or bind `pack` to another key.
 | Tab | Switch to the other panel | `switch_panel` |
 | Backspace, Ctrl+PgUp | Parent folder | `parent` |
 | Ctrl+\ | Root folder | `root` |
+| Ctrl+Home | Home folder | `home_dir` |
 | Alt+Left / Alt+Right | Back / forward in the tab's folder history | `history_back`, `history_forward` |
 | Ctrl+Left / Ctrl+Right | Show the folder under the cursor (on a file: the current folder) in the left / right panel | `open_in_left`, `open_in_right` |
 | Ctrl+Up | Open the folder under the cursor in a new tab in this panel | `open_in_new_tab` |
@@ -142,5 +143,5 @@ These keys are fixed.
 ## Actions without a default key
 
 These can be bound in `keys` or put on the `toolbar`: `target_equals_source`, `invert_selection`, `select_mask`,
-`unselect_mask`, `home_dir`, `reverse_sort`, `hardlink`, `toggle_status_bar`, `toggle_autostart`, `settings`,
+`unselect_mask`, `reverse_sort`, `hardlink`, `toggle_status_bar`, `toggle_autostart`, `settings`,
 `reload_settings`, `settings_folder`, `theme_light`, `theme_dark`, `about`.
