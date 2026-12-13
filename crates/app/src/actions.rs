@@ -247,7 +247,7 @@ impl App {
                 let t = self.loc().display();
                 self.path_edit = Some((self.active, (t, true)));
             }
-            Action::Hotlist => self.modal = Some(Modal::Hotlist),
+            Action::Hotlist => self.modal = Some(Modal::Hotlist(0)),
             Action::Terminal => self.open_terminal(),
             Action::Settings => {
                 let path = wincom_core::config::config_dir().join("config.json");

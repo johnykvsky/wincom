@@ -52,7 +52,8 @@ pub(super) enum Modal {
         title: String,
         msg: String,
     },
-    Hotlist,
+    /// the selected entry
+    Hotlist(usize),
     About,
     /// "Create archive" (Alt+F5)
     Pack(Box<archive_ui::PackDialog>),
@@ -181,16 +182,47 @@ impl App {
                     keep = false;
                 }
             }
-            Modal::Hotlist => {
+            Modal::Hotlist(sel) => {
+                let n = self.cfg.hotlist.len();
+                let (up, down, home, end) = ctx.input(|i| {
+                    (
+                        i.key_pressed(Key::ArrowUp),
+                        i.key_pressed(Key::ArrowDown),
+                        i.key_pressed(Key::Home),
+                        i.key_pressed(Key::End),
+                    )
+                });
+                if n > 0 {
+                    if up {
+                        *sel = (*sel + n - 1) % n;
+                    }
+                    if down {
+                        *sel = (*sel + 1) % n;
+                    }
+                    if home {
+                        *sel = 0;
+                    }
+                    if end {
+                        *sel = n - 1;
+                    }
+                    *sel = (*sel).min(n - 1);
+                }
                 let mut go: Option<PathBuf> = None;
                 win("Hotlist").show(ctx, |ui| {
                     ui.set_min_width(320.0);
-                    for h in &self.cfg.hotlist {
-                        if ui.button(h).clicked() {
+                    for (i, h) in self.cfg.hotlist.iter().enumerate() {
+                        let r = ui.add_sized(
+                            [ui.available_width(), 0.0],
+                            egui::Button::selectable(i == *sel, h.as_str()),
+                        );
+                        if r.clicked() {
                             go = Some(expand(h, Path::new("/")));
                         }
                     }
                 });
+                if enter && n > 0 {
+                    go = Some(expand(&self.cfg.hotlist[*sel], Path::new("/")));
+                }
                 if esc {
                     keep = false;
                 }

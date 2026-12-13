@@ -54,7 +54,7 @@ settings, or bind `pack` to another key.
 | Ctrl+Up | Open the folder under the cursor in a new tab in this panel | `open_in_new_tab` |
 | Ctrl+Shift+Up | Open the folder under the cursor in a new tab in the other panel | `open_in_other_new_tab` |
 | Ctrl+L | Edit the path | `edit_path` |
-| Ctrl+D | Hotlist (favourite folders) | `hotlist` |
+| Ctrl+D | Hotlist (favourite folders): Up / Down (Home / End) to pick, Enter to open, Esc to close | `hotlist` |
 | Ctrl+U | Swap the panels | `swap_panels` |
 | Ctrl+R | Refresh | `refresh` |
 | Ctrl+. | Show / hide hidden files | `toggle_hidden` |
