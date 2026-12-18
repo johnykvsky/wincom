@@ -35,6 +35,9 @@ pub struct Config {
     /// Typing letters jumps to the first file starting with them (Total Commander style).
     /// When off, only Ctrl+S starts quick search.
     pub quick_search_letters: bool,
+    /// Space (`toggle_select`) moves the cursor to the next item after selecting. Insert (`select_down`)
+    /// always moves.
+    pub space_moves_down: bool,
     /// Commands for F3 / F4. `{file}` is replaced by the path; otherwise the path is appended.
     /// F3 opens the built-in text/hex viewer; set false to use `viewer` instead.
     pub internal_viewer: bool,
@@ -100,7 +103,7 @@ pub fn default_keys() -> BTreeMap<String, String> {
         ("Shift+Delete", "delete_permanent"),
         ("F10", "quit"),
         ("Tab", "switch_panel"),
-        ("Insert", "toggle_select"),
+        ("Insert", "select_down"),
         ("Space", "toggle_select"),
         ("Shift+Up", "select_up"),
         ("Shift+Down", "select_down"),
@@ -175,6 +178,7 @@ impl Default for Config {
             single_instance: true,
             tray: true,
             quick_search_letters: true,
+            space_moves_down: false,
             internal_viewer: true,
             viewer: OPEN_CMD.into(),
             editor: OPEN_CMD.into(),

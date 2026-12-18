@@ -83,6 +83,7 @@ impl App {
                 }
             }
             Action::ToggleSelect | Action::SelectDown => {
+                let down = a == Action::SelectDown || self.cfg.space_moves_down;
                 let t = self.tab();
                 let c = t.cursor;
                 t.toggle_select(c);
@@ -91,7 +92,9 @@ impl App {
                 {
                     t.start_size(c);
                 }
-                t.set_cursor(c as isize + 1)
+                if down {
+                    t.set_cursor(c as isize + 1)
+                }
             }
             Action::SelectUp => {
                 let t = self.tab();

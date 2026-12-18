@@ -73,7 +73,8 @@ settings, or bind `pack` to another key.
 
 | Key | Does | Action |
 |---|---|---|
-| Insert, Space | Select / unselect the item under the cursor (on a folder also calculates its size) | `toggle_select` |
+| Space | Select / unselect the item under the cursor (on a folder also calculates its size). The cursor stays put unless `space_moves_down` is set | `toggle_select` |
+| Insert | Select / unselect and move to the next item | `select_down` |
 | Shift+Up / Shift+Down | Select while moving | `select_up`, `select_down` |
 | Ctrl+A | Select all | `select_all` |
 | Ctrl+Shift+A | Unselect all | `unselect_all` |

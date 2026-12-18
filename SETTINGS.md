@@ -48,6 +48,7 @@ Default `buttons`: `F3 View` (`view`), `F4 Edit` (`edit`), `F5 Copy` (`copy`), `
 | `single_instance` | bool | `true` | A second `wincom ...` launch gives its folders to the running window as new tabs, brings that window to the front and exits. Needs a restart. |
 | `tray` | bool | `true` | Show a tray icon. The window's close button then hides wincom to the tray; F10, File -> Exit or tray -> Quit really quit. Without a tray host on the desktop, the close button just exits. Needs a restart. |
 | `quick_search_letters` | bool | `true` | Typing letters jumps to the first file or folder starting with them. When `false`, only Ctrl+S starts quick search. |
+| `space_moves_down` | bool | `false` | After Space selects or unselects an item, the cursor moves to the next item. When `false`, the cursor stays where it is. Insert always moves down. |
 | `confirm_delete` | bool | `true` | Ask before moving to trash (F8) or deleting permanently (Shift+F8). |
 | `hotlist` | list of strings | `["~", "/", "/tmp", "~/Downloads"]` | Folders offered by the hotlist (Ctrl+D). `~` means your home folder. |
 
