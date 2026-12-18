@@ -21,7 +21,7 @@ impl App {
     pub(super) fn on_key(&mut self, ctx: &egui::Context, key: Key, m: egui::Modifiers) {
         let typing = self.quick.is_some();
         // while quick-searching, Up/Down jump to the previous/next match
-        if self.quick.is_some() && !m.ctrl && !m.alt && !m.shift {
+        if self.quick.is_some() && !m.command && !m.alt && !m.shift {
             match key {
                 Key::ArrowDown => return self.quick_next(1),
                 Key::ArrowUp => return self.quick_next(-1),
@@ -36,7 +36,7 @@ impl App {
                 }
                 return;
             }
-            Key::Backspace if typing && !m.ctrl => {
+            Key::Backspace if typing && !m.command => {
                 if let Some(q) = &mut self.quick {
                     q.pop();
                     if q.is_empty() {
@@ -47,7 +47,7 @@ impl App {
                 }
                 return;
             }
-            Key::Enter if !m.ctrl && !m.shift => {
+            Key::Enter if !m.command && !m.shift => {
                 if self.quick.take().is_some() {
                     self.action(Action::Open);
                     return;

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 const PREFIX: &str = "wincom-tmp-";
 
 /// The folders that may hold temporary copies: memory first, then disk.
+#[cfg(not(target_os = "macos"))]
 fn bases() -> Vec<PathBuf> {
     let mut v = vec![];
     if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR").filter(|r| !r.is_empty()) {
@@ -26,6 +27,17 @@ fn bases() -> Vec<PathBuf> {
         v.push(c.join("wincom"));
     }
     v.push(std::env::temp_dir());
+    v
+}
+
+/// macOS: `$TMPDIR` is a private per-user folder cleared at reboot (the XDG_RUNTIME_DIR analog);
+/// `~/Library/Caches/wincom` holds bigger copies.
+#[cfg(target_os = "macos")]
+fn bases() -> Vec<PathBuf> {
+    let mut v = vec![std::env::temp_dir()];
+    if let Some(c) = dirs::cache_dir() {
+        v.push(c.join("wincom"));
+    }
     v
 }
 
@@ -150,6 +162,20 @@ pub fn scratch(size: u64) -> io::Result<Scratch> {
     Err(last)
 }
 
+/// Does a process with this id exist? `kill(pid, 0)` checks without sending a signal: it fails with
+/// `ESRCH` when there is no such process and `EPERM` when it exists but belongs to someone else.
+/// (Not `/proc/<pid>`: macOS has no `/proc`, so every other wincom would look dead.)
+fn process_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// Removes temporary folders left by wincom processes that no longer run (a crash, a power cut).
 pub fn clean_stale() {
     for base in bases() {
@@ -166,7 +192,7 @@ pub fn clean_stale() {
             else {
                 continue;
             };
-            if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+            if pid != std::process::id() && !process_alive(pid) {
                 remove_private(&e.path());
             }
         }
@@ -176,6 +202,20 @@ pub fn clean_stale() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_alive_without_proc() {
+        assert!(process_alive(std::process::id()));
+        assert!(
+            process_alive(1),
+            "init/launchd runs as root: EPERM still means alive"
+        );
+        // spawn and reap a child: its pid is then free
+        let mut c = std::process::Command::new("true").spawn().unwrap();
+        let pid = c.id();
+        c.wait().unwrap();
+        assert!(!process_alive(pid));
+    }
 
     #[test]
     fn slots_are_private_and_removed() {

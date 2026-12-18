@@ -3,6 +3,7 @@ mod archive_ui;
 mod checksum;
 mod cli;
 mod dialogs;
+mod dock;
 mod input;
 mod ipc;
 mod keys;
@@ -550,6 +551,7 @@ impl App {
 
     fn show_window(&mut self, ctx: &egui::Context) {
         self.window_hidden = false;
+        dock::set_visible(true);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -557,6 +559,7 @@ impl App {
 
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.window_hidden = true;
+        dock::set_visible(false);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
@@ -989,6 +992,22 @@ impl eframe::App for App {
     }
 }
 
+/// macOS: no winit default menu bar. Its "Quit" item owns Cmd+Q and calls `terminate:`, which ends the process
+/// at once - a running copy is cut off mid-file and the state is not saved. Without it Cmd+Q reaches the app
+/// as the `ctrl+q` key (see `keys::combo`) and goes through the normal quit path, like F10.
+#[cfg(target_os = "macos")]
+fn macos_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
+    use winit::platform::macos::EventLoopBuilderExtMacOS;
+    Some(Box::new(|b| {
+        b.with_default_menu(false);
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
+    None
+}
+
 fn main() -> eframe::Result {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let (reqs, hidden) = match cli::parse(std::env::args().skip(1), &cwd) {
@@ -1028,6 +1047,7 @@ fn main() -> eframe::Result {
                 width: 64,
                 height: 64,
             }),
+        event_loop_builder: macos_event_loop_hook(),
         ..Default::default()
     };
     eframe::run_native(

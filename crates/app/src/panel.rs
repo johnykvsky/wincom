@@ -1173,7 +1173,7 @@ fn list(
                     }
                 }
                 if resp.clicked() {
-                    if resp.ctx.input(|i| i.modifiers.ctrl) {
+                    if resp.ctx.input(|i| i.modifiers.command) {
                         ctrl_click = Some(i)
                     } else {
                         clicked = Some(i)

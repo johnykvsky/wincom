@@ -468,6 +468,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn non_utf8_names_are_renamed_by_their_bytes() {
         use std::os::unix::ffi::OsStrExt;

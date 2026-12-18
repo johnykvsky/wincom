@@ -372,6 +372,8 @@ mod tests {
         assert!(sub.unknown && sub.is_dir);
     }
     /// Regression: "f\xff" and "f\u{FFFD}" used to be one entry name, so deleting one removed the other.
+    /// macOS filesystems reject file names that are not valid UTF-8, so this only runs on Linux.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn non_utf8_names_stay_distinct() {
         use std::os::unix::ffi::OsStrExt;

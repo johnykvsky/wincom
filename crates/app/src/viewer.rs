@@ -1,3 +1,4 @@
+use crate::keys;
 use crate::theme::Pal;
 use eframe::egui::{
     self, Align2, Color32, Event, FontId, Key, Rect, Sense, Vec2, ViewportBuilder, ViewportCommand,
@@ -614,7 +615,10 @@ impl ViewerWin {
                             }
                         });
                         ui.menu_button("Search", |ui| {
-                            if ui.button("Find...   Ctrl+F / F7").clicked() {
+                            if ui
+                                .button(format!("Find...   {} / F7", keys::display_combo("Ctrl+F")))
+                                .clicked()
+                            {
                                 self.open_bar(Bar::Find);
                                 ui.close();
                             }
@@ -622,12 +626,21 @@ impl ViewerWin {
                                 self.find(true);
                                 ui.close();
                             }
-                            if ui.button("Find previous   Shift+Enter").clicked() {
+                            if ui
+                                .button(format!(
+                                    "Find previous   {}",
+                                    keys::display_combo("Shift+Enter")
+                                ))
+                                .clicked()
+                            {
                                 self.find(false);
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("Go to...   Ctrl+G").clicked() {
+                            if ui
+                                .button(format!("Go to...   {}", keys::display_combo("Ctrl+G")))
+                                .clicked()
+                            {
                                 self.open_bar(Bar::Goto);
                                 ui.close();
                             }
@@ -807,11 +820,11 @@ impl ViewerWin {
             else {
                 continue;
             };
-            if m.ctrl && key == Key::F || key == Key::F7 {
+            if m.command && key == Key::F || key == Key::F7 {
                 self.open_bar(Bar::Find);
                 continue;
             }
-            if m.ctrl && key == Key::G {
+            if m.command && key == Key::G {
                 self.open_bar(Bar::Goto);
                 continue;
             }
@@ -828,7 +841,7 @@ impl ViewerWin {
                 continue;
             } // typing in the find / go-to field
             match key {
-                Key::A if m.ctrl => self.select_all(),
+                Key::A if m.command => self.select_all(),
                 Key::Enter if self.bar == Bar::Find || self.found.is_some() => self.find(!m.shift),
                 Key::F => {
                     self.follow = {
@@ -852,7 +865,7 @@ impl ViewerWin {
                 Key::PageUp | Key::Backspace => self.scroll_rows(-page),
                 Key::PageDown | Key::Space => self.scroll_rows(page),
                 Key::Home => {
-                    if m.ctrl || self.wrap || self.mode == Mode::Hex || self.hscroll == 0 {
+                    if m.command || self.wrap || self.mode == Mode::Hex || self.hscroll == 0 {
                         self.home()
                     } else {
                         self.hscroll = 0
@@ -860,10 +873,10 @@ impl ViewerWin {
                 }
                 Key::End => self.end(),
                 Key::ArrowLeft => {
-                    self.hscroll = self.hscroll.saturating_sub(if m.ctrl { 20 } else { 4 })
+                    self.hscroll = self.hscroll.saturating_sub(if m.command { 20 } else { 4 })
                 }
                 Key::ArrowRight if !self.wrap && self.mode == Mode::Text => {
-                    self.hscroll += if m.ctrl { 20 } else { 4 }
+                    self.hscroll += if m.command { 20 } else { 4 }
                 }
                 _ => {}
             }
@@ -1133,7 +1146,8 @@ impl ViewerWin {
             if ui
                 .add_enabled(
                     sel.is_some(),
-                    egui::Button::new("Copy to clipboard").shortcut_text("Ctrl+C"),
+                    egui::Button::new("Copy to clipboard")
+                        .shortcut_text(keys::display_combo("Ctrl+C")),
                 )
                 .clicked()
             {
@@ -1141,7 +1155,7 @@ impl ViewerWin {
                 ui.close();
             }
             if ui
-                .add(egui::Button::new("Select all").shortcut_text("Ctrl+A"))
+                .add(egui::Button::new("Select all").shortcut_text(keys::display_combo("Ctrl+A")))
                 .clicked()
             {
                 want_all = true;

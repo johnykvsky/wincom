@@ -6,7 +6,7 @@ Fast, simple two-panel file manager in Rust (egui). Inspired by Total Commander 
 
 ![Screenshot](wincom.jpg)
 
-Linux only for now; no network, no plugins, English only.
+Linux and macOS; no network, no plugins, English only.
 See [how it compares to Double Commander and Total Commander](COMPARISON.md).
 
     cargo run --release -p wincom
@@ -14,13 +14,14 @@ See [how it compares to Double Commander and Total Commander](COMPARISON.md).
 Layout: `crates/core` (listing, sorting, file operations, watcher, config - no UI) and `crates/app` (egui UI).
 Run `make help` for build targets: `build`, `run`, `test`, `test-fat` (FAT/exFAT tests on loop-mounted images, needs sudo), `check`, `lint`, `fmt`, `clean`, `install`/`uninstall`, `reset-config`.
 
-## Config (`~/.config/wincom/`)
-Settings live in `~/.config/wincom/config.json`. **Settings -> Edit settings (config.json)...** opens it in your `editor`, and
+## Config (`~/.config/wincom/`, macOS: `~/Library/Application Support/wincom/`)
+Settings live in `~/.config/wincom/config.json` on Linux (on macOS: `~/Library/Application Support/wincom/config.json`). **Settings -> Edit settings (config.json)...** opens it in your `editor`, and
 **Settings -> Reload settings** applies it without a restart. Every option (theme, editor/viewer, terminal, toolbar, keys, ...)
 is listed and explained in [SETTINGS.md](SETTINGS.md).
 
 ## Keyboard shortcuts
 All default keys (Total Commander / Double Commander style) are listed in [SHORTCUTS.md](SHORTCUTS.md).
+On macOS every `Ctrl+` shortcut in the docs is `Cmd` (`⌘`), and `Cmd+Q` quits as well as F10.
 
 ## Command-line options and single instance
     wincom [OPTIONS] [PATH]...        -l/--left DIR   -r/--right DIR   --hidden   -V/--version   -h/--help
@@ -37,6 +38,14 @@ Every PATH opens as a new tab in the active panel (a file path opens its folder 
 - **Start at login**: Show -> *Start at login (in tray)* (checkbox; also bindable as the `toggle_autostart` action) writes / removes
   `~/.config/autostart/wincom.desktop`, which runs `wincom --hidden`. At login wincom then sits in the tray; click the tray icon to open it.
   The entry points to the binary you ran when you ticked it, so tick it again after moving the binary.
+- **macOS**: `make mac-app` builds `dist/wincom.app` (with icon and an ad-hoc signature), `make mac-install` copies it to
+  `/Applications` and `make uninstall-mac` removes it and the login entry. On macOS *Start at login* writes
+  `~/Library/LaunchAgents/com.wincom.plist` instead of the XDG `.desktop` entry, the tray icon is in the menu bar, and
+  "Open with" lists the `.app` bundles in `~/Applications`, `/Applications` and `/System/Applications`.
+  While the window is hidden in the menu bar wincom has no Dock icon; *Show wincom* in the menu-bar menu brings both back.
+  Trash (F8) moves items to the Finder Trash without asking for permission to control Finder, so Finder's *Put Back* is
+  not offered for them (drag them out of the Trash instead). There is no native app menu: Cmd+Q is wincom's own quit
+  (it waits for running copies), so the system's *Hide* / *Minimize* menu shortcuts are not available.
 
 ## Status bar
 The line under the panels describes the file under the cursor: name, **type** (from the file's magic bytes and extension - e.g.

@@ -132,7 +132,7 @@ impl App {
                     Some(Item::Action(a)) => {
                         let (icon, title) = look(a);
                         let tip = match self.keymap.by_action.get(&a) {
-                            Some(k) => format!("{title}   ({k})"),
+                            Some(k) => format!("{title}   ({})", keys::display_combo(k)),
                             None => title.to_string(),
                         };
                         let text = match icon {

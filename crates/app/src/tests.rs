@@ -1,5 +1,6 @@
 //! Tests of the app-side logic that decides *which* files an operation touches and *where* they go.
 use super::*;
+#[cfg(not(target_os = "macos"))]
 use std::os::unix::ffi::OsStrExt;
 use wincom_core::entry::Sort;
 
@@ -52,6 +53,8 @@ fn sources_are_the_selection_or_else_the_cursor() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Uses a file name with bytes that are not valid UTF-8; macOS filesystems reject those.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn sources_use_exact_on_disk_names() {
     let d = tmp("raw");
@@ -71,6 +74,8 @@ fn sources_use_exact_on_disk_names() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Uses a file name with bytes that are not valid UTF-8; macOS filesystems reject those.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn rename_items_carry_raw_names_and_real_text() {
     let d = tmp("ritems");
@@ -101,6 +106,8 @@ fn rename_items_carry_raw_names_and_real_text() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Uses a file name with bytes that are not valid UTF-8; macOS filesystems reject those.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn multi_rename_window_hands_over_raw_names() {
     let d = tmp("mwin");

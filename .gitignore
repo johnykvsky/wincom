@@ -1,5 +1,6 @@
 # Build output (debug and release)
 /target/
+/dist/
 **/*.rs.bk
 *.pdb
 

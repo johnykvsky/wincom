@@ -18,7 +18,8 @@ pub fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
-fn renameat2_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+#[cfg(target_os = "linux")]
+fn rename_noreplace_native(from: &Path, to: &Path) -> io::Result<()> {
     let (a, b) = (cstr(from)?, cstr(to)?);
     // a raw syscall: the libc wrapper is missing on musl
     let r = unsafe {
@@ -31,6 +32,18 @@ fn renameat2_noreplace(from: &Path, to: &Path) -> io::Result<()> {
             libc::RENAME_NOREPLACE,
         )
     };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// macOS has no `renameat2`: `renamex_np(RENAME_EXCL)` is the atomic no-replace rename.
+#[cfg(target_os = "macos")]
+fn rename_noreplace_native(from: &Path, to: &Path) -> io::Result<()> {
+    let (a, b) = (cstr(from)?, cstr(to)?);
+    let r = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
     if r == 0 {
         Ok(())
     } else {
@@ -51,9 +64,15 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 /// `kernel` / `links` switch the first two strategies off, so tests can reach the fallbacks.
 fn noreplace_impl(from: &Path, to: &Path, kernel: bool, links: bool) -> io::Result<()> {
     if kernel {
-        match renameat2_noreplace(from, to) {
+        match rename_noreplace_native(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if !matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) => {
+            // filesystem does not support atomic no-replace rename: fall through to the fallbacks
+            Err(e)
+                if !matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP)
+                ) =>
+            {
                 return Err(e)
             }
             Err(_) => {}
@@ -143,7 +162,10 @@ pub fn case_insensitive_with(dir: &Path, sample: &str) -> Option<bool> {
     Some(same_inode(&dir.join(sample), &dir.join(flipped)))
 }
 
-/// Filesystem type magic of the filesystem holding `p` (`statfs.f_type`).
+const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
+
+/// Filesystem type magic of the filesystem holding `p` (`statfs.f_type` on Linux).
+#[cfg(target_os = "linux")]
 pub fn fs_type(p: &Path) -> Option<i64> {
     let c = cstr(p).ok()?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -153,7 +175,25 @@ pub fn fs_type(p: &Path) -> Option<i64> {
     Some(st.f_type as i64)
 }
 
-const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
+/// On macOS `statfs.f_type` is not a filesystem magic: the type is the name in `f_fstypename`.
+/// FAT volumes (`msdos`) map to [`MSDOS_SUPER_MAGIC`]; anything else to a stable hash of the name.
+#[cfg(target_os = "macos")]
+pub fn fs_type(p: &Path) -> Option<i64> {
+    let c = cstr(p).ok()?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_bytes();
+    if name == b"msdos" {
+        return Some(MSDOS_SUPER_MAGIC);
+    }
+    let mut h: i64 = 0;
+    for &b in name {
+        h = h.wrapping_mul(31).wrapping_add(b as i64);
+    }
+    Some(h)
+}
 
 /// Largest file the filesystem holding `dir` can store, when it has a small limit (FAT: 4 GiB - 1).
 pub fn max_file_size(dir: &Path) -> Option<u64> {
@@ -278,11 +318,12 @@ mod tests {
     }
 
     #[test]
-    fn case_probe_on_case_sensitive_fs() {
+    fn case_probe_matches_the_filesystem() {
         let d = tmp("ci");
         std::fs::write(d.join("abc"), "").unwrap();
-        // /tmp is ext4/tmpfs/btrfs: case-sensitive
-        assert_eq!(case_insensitive_with(&d, "abc"), Some(false));
+        // Linux /tmp is usually case-sensitive; macOS APFS is usually case-insensitive
+        let insensitive = d.join("ABC").exists();
+        assert_eq!(case_insensitive_with(&d, "abc"), Some(insensitive));
         assert_eq!(case_insensitive_with(&d, "123"), None);
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -53,3 +53,22 @@ jobs:
           sudo mount -t exfat -o loop,uid=$(id -u),gid=$(id -g) "$RUNNER_TEMP/exfat.img" /mnt/wc_exfat
           WINCOM_TEST_FAT=/mnt/wc_fat WINCOM_TEST_EXFAT=/mnt/wc_exfat \
             cargo test -p wincom-core --test fat --locked -- --nocapture
+
+  macos:
+    name: macOS clippy and tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked

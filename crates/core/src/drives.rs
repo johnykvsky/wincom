@@ -1,4 +1,5 @@
-//! Lists mounted block-device filesystems (system drive, partitions, USB sticks) from /proc/self/mountinfo.
+//! Lists mounted block-device filesystems (system drive, partitions, USB sticks): on Linux from
+//! `/proc/self/mountinfo`, on macOS from `getmntinfo`.
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -13,7 +14,8 @@ pub struct Drive {
     pub fstype: String,
 }
 
-/// Mount points that are system plumbing, never shown.
+/// Mount points that are system plumbing, never shown (Linux).
+#[cfg(target_os = "linux")]
 const HIDDEN_PREFIXES: &[&str] = &[
     "/boot", "/snap", "/var", "/etc", "/usr", "/sys", "/proc", "/dev", "/tmp", "/root",
 ];
@@ -68,15 +70,54 @@ pub fn parse_mounts(mountinfo: &[u8]) -> Vec<Mount> {
     out
 }
 
-fn read_mountinfo() -> Vec<Mount> {
+#[cfg(target_os = "linux")]
+fn read_mounts() -> Vec<Mount> {
     std::fs::read("/proc/self/mountinfo")
         .map(|b| parse_mounts(&b))
         .unwrap_or_default()
 }
 
+/// macOS mount table via `getfsstat(2)` into our own buffer. (Not `getmntinfo(3)`: it returns a
+/// static buffer shared by all threads, and the delete thread reads the mounts while the UI lists drives.)
+#[cfg(target_os = "macos")]
+fn read_mounts() -> Vec<Mount> {
+    let mut entries: Vec<libc::statfs> = Vec::new();
+    // the mount count can change between the two calls: retry with room to spare
+    for _ in 0..4 {
+        let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        if n <= 0 {
+            return Vec::new();
+        }
+        let cap = n as usize + 8;
+        entries = vec![unsafe { std::mem::zeroed() }; cap];
+        let bytes = (cap * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+        let got = unsafe { libc::getfsstat(entries.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+        if got < 0 {
+            return Vec::new();
+        }
+        if (got as usize) < cap {
+            entries.truncate(got as usize);
+            break;
+        }
+    }
+    let cstr = |b: &[libc::c_char]| -> String {
+        unsafe { std::ffi::CStr::from_ptr(b.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    entries
+        .iter()
+        .map(|m| Mount {
+            mount: PathBuf::from(cstr(&m.f_mntonname)),
+            fstype: cstr(&m.f_fstypename),
+            device: cstr(&m.f_mntfromname),
+        })
+        .collect()
+}
+
 /// Every mount point (e.g. so that a permanent delete never empties a mounted drive).
 pub fn mount_points() -> HashSet<PathBuf> {
-    read_mountinfo().into_iter().map(|m| m.mount).collect()
+    read_mounts().into_iter().map(|m| m.mount).collect()
 }
 
 /// The drives worth a button, from mountinfo text.
@@ -105,12 +146,26 @@ fn drives_from(mounts: Vec<Mount>) -> Vec<Drive> {
             continue;
         }
         let root = mount == Path::new("/");
-        let under_run_media = mount.starts_with("/run/media");
-        if !root && !under_run_media && HIDDEN_PREFIXES.iter().any(|p| mount.starts_with(p)) {
-            continue;
+        #[cfg(target_os = "macos")]
+        {
+            // macOS has many system mounts under /System/Volumes, /private/var, ...;
+            // show the boot volume and external/local volumes under /Volumes only.
+            if !root && !mount.starts_with("/Volumes/") {
+                continue;
+            }
+            if matches!(fstype.as_str(), "autofs" | "devfs" | "nullfs" | "volfs") {
+                continue;
+            }
         }
-        if mount.starts_with("/run") && !under_run_media {
-            continue;
+        #[cfg(target_os = "linux")]
+        {
+            let under_run_media = mount.starts_with("/run/media");
+            if !root && !under_run_media && HIDDEN_PREFIXES.iter().any(|p| mount.starts_with(p)) {
+                continue;
+            }
+            if mount.starts_with("/run") && !under_run_media {
+                continue;
+            }
         }
         if out.iter().any(|d| d.mount == mount) {
             continue;
@@ -135,7 +190,7 @@ fn drives_from(mounts: Vec<Mount>) -> Vec<Drive> {
 }
 
 pub fn list() -> Vec<Drive> {
-    drives_from(read_mountinfo())
+    drives_from(read_mounts())
 }
 
 /// Index of the drive whose mount point is the longest prefix of `path`.
@@ -148,7 +203,7 @@ pub fn containing(drives: &[Drive], path: &Path) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     const SAMPLE: &str = "\
@@ -199,5 +254,23 @@ mod tests {
         .collect();
         assert!(m.contains(Path::new("/")));
         assert!(m.contains(Path::new("/mnt/my disk")));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use super::*;
+    #[test]
+    fn lists_the_boot_volume_and_volumes_only() {
+        let d = list();
+        assert!(
+            d.iter()
+                .any(|x| x.mount == Path::new("/") && x.label == "/"),
+            "{d:?}"
+        );
+        assert!(d
+            .iter()
+            .all(|x| x.mount == Path::new("/") || x.mount.starts_with("/Volumes/")));
+        assert_eq!(containing(&d, Path::new("/Users/x")), Some(0));
     }
 }

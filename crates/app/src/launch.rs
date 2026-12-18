@@ -39,6 +39,7 @@ pub(super) fn fill(template: &[String], dir: &Path, cmd: &str) -> Vec<String> {
 }
 
 /// argv that opens a terminal in `dir` (config `terminal_open`, else an autodetected emulator).
+#[cfg(not(target_os = "macos"))]
 pub(super) fn terminal_open_argv(cfg: &Config, dir: &Path) -> Option<Vec<String>> {
     if !cfg.terminal_open.is_empty() {
         return Some(fill(&cfg.terminal_open, dir, ""));
@@ -47,6 +48,7 @@ pub(super) fn terminal_open_argv(cfg: &Config, dir: &Path) -> Option<Vec<String>
 }
 
 /// argv that runs `cmd` (a shell command line) in a terminal (config `terminal_run`, else an autodetected emulator).
+#[cfg(not(target_os = "macos"))]
 pub(super) fn terminal_run_argv(cfg: &Config, dir: &Path, cmd: &str) -> Option<Vec<String>> {
     if !cfg.terminal_run.is_empty() {
         return Some(fill(&cfg.terminal_run, dir, cmd));
@@ -58,6 +60,43 @@ pub(super) fn terminal_run_argv(cfg: &Config, dir: &Path, cmd: &str) -> Option<V
         "-e"
     };
     Some(vec![t, sep.into(), "sh".into(), "-c".into(), cmd.into()])
+}
+
+/// macOS: configured command, else a terminal emulator from PATH, else Terminal.app opened on the folder.
+#[cfg(target_os = "macos")]
+pub(super) fn terminal_open_argv(cfg: &Config, dir: &Path) -> Option<Vec<String>> {
+    if !cfg.terminal_open.is_empty() {
+        return Some(fill(&cfg.terminal_open, dir, ""));
+    }
+    if let Some(t) = find_terminal() {
+        return Some(vec![t]);
+    }
+    Some(vec![
+        "open".into(),
+        "-a".into(),
+        "Terminal".into(),
+        dir.display().to_string(),
+    ])
+}
+
+/// macOS: configured command, else a terminal emulator from PATH, else Terminal.app driven by osascript.
+#[cfg(target_os = "macos")]
+pub(super) fn terminal_run_argv(cfg: &Config, dir: &Path, cmd: &str) -> Option<Vec<String>> {
+    if !cfg.terminal_run.is_empty() {
+        return Some(fill(&cfg.terminal_run, dir, cmd));
+    }
+    if let Some(t) = find_terminal() {
+        return Some(vec![t, "-e".into(), "sh".into(), "-c".into(), cmd.into()]);
+    }
+    let line = format!("cd {} && {}", sh_quote(&dir.display().to_string()), cmd);
+    let escaped = line.replace('\\', "\\\\").replace('"', "\\\"");
+    Some(vec![
+        "osascript".into(),
+        "-e".into(),
+        format!("tell application \"Terminal\" to do script \"{escaped}\""),
+        "-e".into(),
+        "tell application \"Terminal\" to activate".into(),
+    ])
 }
 
 pub(super) fn spawn_argv(argv: &[String], dir: &Path) -> std::io::Result<()> {
@@ -72,6 +111,7 @@ pub(super) fn spawn_argv(argv: &[String], dir: &Path) -> std::io::Result<()> {
 pub(super) const NO_TERMINAL: &str =
     "no terminal emulator found: set \"terminal_open\" / \"terminal_run\" in config.json";
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn find_terminal() -> Option<String> {
     let path = std::env::var_os("PATH")?;
     [
@@ -87,6 +127,25 @@ pub(super) fn find_terminal() -> Option<String> {
     .iter()
     .find(|t| std::env::split_paths(&path).any(|d| d.join(t).is_file()))
     .map(|s| s.to_string())
+}
+
+/// macOS terminal emulators installed as command-line binaries (`Terminal.app` is the fallback).
+/// Apps started from Finder or the Dock get a minimal PATH (`/usr/bin:/bin:/usr/sbin:/sbin`), so the
+/// Homebrew folders are searched too, and a binary found there is returned with its full path.
+#[cfg(target_os = "macos")]
+pub(super) fn find_terminal() -> Option<String> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let extra = std::path::PathBuf::from(extra);
+        if !dirs.contains(&extra) {
+            dirs.push(extra);
+        }
+    }
+    ["kitty", "alacritty", "wezterm", "ghostty", "xterm"]
+        .iter()
+        .find_map(|t| dirs.iter().map(|d| d.join(t)).find(|p| p.is_file()))
+        .map(|p| p.display().to_string())
 }
 
 impl App {

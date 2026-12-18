@@ -1,6 +1,6 @@
 # Settings
 
-wincom keeps its settings in `~/.config/wincom/` (`$XDG_CONFIG_HOME/wincom` if that is set).
+wincom keeps its settings in `~/.config/wincom/` on Linux (`$XDG_CONFIG_HOME/wincom` if that is set), and in `~/Library/Application Support/wincom/` on macOS.
 
 | File | What it holds |
 |---|---|
@@ -13,7 +13,7 @@ wincom keeps its settings in `~/.config/wincom/` (`$XDG_CONFIG_HOME/wincom` if t
 - **Settings -> Edit settings (config.json)...** opens the file in your `editor`.
 - **Settings -> Reload settings** applies the file without a restart. `tray` and `single_instance` still need a restart.
   If the file has a syntax error, reload shows the error and keeps the settings you already have.
-- **Settings -> Open settings folder** shows `~/.config/wincom` in the active panel.
+- **Settings -> Open settings folder** shows the config folder in the active panel.
 - These are also bindable actions: `settings`, `reload_settings` and `settings_folder`.
 
 `config.json` is written with all defaults on first run. Any option you leave out of the file gets its default value, so a
@@ -56,8 +56,8 @@ Default `buttons`: `F3 View` (`view`), `F4 Edit` (`edit`), `F5 Copy` (`copy`), `
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `internal_viewer` | bool | `true` | F3 opens the built-in text/hex viewer. Set `false` to make F3 run `viewer` instead. |
-| `viewer` | string | `"xdg-open"` | The external viewer. Alt+F3 always uses it. F3 uses it only when `internal_viewer` is `false`. |
-| `editor` | string | `"xdg-open"` | The editor for F4, for Shift+F4 (new file) and for Settings -> Edit settings. |
+| `viewer` | string | `"xdg-open"` (macOS: `"open"`) | The external viewer. Alt+F3 always uses it. F3 uses it only when `internal_viewer` is `false`. |
+| `editor` | string | `"xdg-open"` (macOS: `"open"`) | The editor for F4, for Shift+F4 (new file) and for Settings -> Edit settings. |
 | `terminal_open` | list of strings | `[]` | The command (argv) that opens a terminal in a folder (F9, Ctrl+Shift+T, Tools -> Open terminal here). `{dir}` is replaced by the folder. `[]` autodetects a terminal. |
 | `terminal_run` | list of strings | `[]` | The command (argv) that runs a command line in a terminal. "Open with" uses it for applications whose `.desktop` entry has `Terminal=true`. `{cmd}` is replaced by the command line and `{dir}` by the folder. `[]` autodetects. |
 
@@ -76,7 +76,8 @@ How `viewer` and `editor` are run:
 ```
 
 Terminal autodetection tries, in order: `kitty`, `alacritty`, `konsole`, `gnome-terminal`, `xfce4-terminal`, `foot`, `wezterm`,
-`xterm`. Example for ghostty, which isn't detected automatically:
+`xterm` (macOS: `kitty`, `alacritty`, `wezterm`, `ghostty`, `xterm`, falling back to `Terminal.app`). Example for ghostty on Linux,
+where it isn't detected automatically:
 
 ```json
 "terminal_open": ["ghostty", "--working-directory={dir}"],
@@ -87,7 +88,7 @@ Terminal autodetection tries, in order: `kitty`, `alacritty`, `konsole`, `gnome-
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `keys` | object | see [SHORTCUTS.md](SHORTCUTS.md) | Key combo -> action name, for example `"Ctrl+F5": "sort_date"`. Your entries are merged over the defaults, so list only the keys you change. An empty string unbinds a default key: `"Alt+F4": ""`. |
+| `keys` | object | see [SHORTCUTS.md](SHORTCUTS.md) | Key combo -> action name, for example `"Ctrl+F5": "sort_date"`. On macOS `Ctrl+` means `Cmd+` (`⌘`). Your entries are merged over the defaults, so list only the keys you change. An empty string unbinds a default key: `"Alt+F4": ""`. |
 
 All default keys and every action name are listed in [SHORTCUTS.md](SHORTCUTS.md).
 

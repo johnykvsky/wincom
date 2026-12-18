@@ -507,7 +507,7 @@ impl App {
             {
                 return self.go_to(Location::archive_root(path), None);
             }
-            if let Err(err) = self.run_tool("xdg-open", &path) {
+            if let Err(err) = self.run_tool(wincom_core::config::OPEN_CMD, &path) {
                 self.msg("Error", err.to_string());
             }
         }

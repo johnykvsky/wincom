@@ -19,7 +19,7 @@ impl App {
         let item = |ui: &mut egui::Ui, pick: &mut Option<Action>, label: &str, a: Action| {
             let mut b = egui::Button::new(label);
             if let Some(k) = km.get(&a) {
-                b = b.shortcut_text(k.as_str());
+                b = b.shortcut_text(keys::display_combo(k));
             }
             if ui.add(b).clicked() {
                 *pick = Some(a);
@@ -212,7 +212,7 @@ impl App {
                     let mut item = |ui: &mut egui::Ui, label: &str, a: Action| {
                         let mut b = egui::Button::new(label).frame(false);
                         if let Some(k) = km.get(&a) {
-                            b = b.shortcut_text(k.as_str());
+                            b = b.shortcut_text(keys::display_combo(k));
                         }
                         if ui.add_sized([ui.available_width(), 0.0], b).clicked() {
                             pick = Some(a);

@@ -60,12 +60,36 @@ impl Pal {
     }
 }
 
-fn font_file(family: &str) -> Option<Vec<u8>> {
+/// Font file bytes and the face index inside it (collections such as `.ttc` hold several faces).
+#[cfg(target_os = "linux")]
+fn font_file(family: &str) -> Option<(Vec<u8>, u32)> {
     let out = std::process::Command::new("fc-match")
         .args(["-f", "%{file}", family])
         .output()
         .ok()?;
-    std::fs::read(String::from_utf8_lossy(&out.stdout).trim()).ok()
+    std::fs::read(String::from_utf8_lossy(&out.stdout).trim())
+        .ok()
+        .map(|b| (b, 0))
+}
+
+/// macOS has no fontconfig: resolve the family with fontdb (CoreText-style system font database).
+#[cfg(target_os = "macos")]
+fn font_file(family: &str) -> Option<(Vec<u8>, u32)> {
+    use std::sync::OnceLock;
+    static DB: OnceLock<fontdb::Database> = OnceLock::new();
+    let db = DB.get_or_init(|| {
+        let mut d = fontdb::Database::new();
+        d.load_system_fonts();
+        d
+    });
+    let id = db.query(&fontdb::Query {
+        families: &[fontdb::Family::Name(family)],
+        weight: fontdb::Weight::NORMAL,
+        stretch: fontdb::Stretch::Normal,
+        style: fontdb::Style::Normal,
+    })?;
+    // many macOS system fonts are `.ttc` collections: keep the index of the face that matched
+    db.with_face_data(id, |data, index| (data.to_vec(), index))
 }
 
 pub fn apply(ctx: &egui::Context, t: &Theme) {
@@ -75,10 +99,12 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
         (&t.font.ui, "ui", FontFamily::Proportional),
         (&t.font.mono, "mono", FontFamily::Monospace),
     ] {
-        if let Some(bytes) = font_file(fam) {
-            fonts
-                .font_data
-                .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+        if let Some((bytes, index)) = font_file(fam) {
+            let data = FontData {
+                index,
+                ..FontData::from_owned(bytes)
+            };
+            fonts.font_data.insert(name.into(), Arc::new(data));
             fonts.families.get_mut(&key).unwrap().insert(0, name.into());
         }
     }

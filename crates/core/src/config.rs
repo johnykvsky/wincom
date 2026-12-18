@@ -2,6 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Default command that opens a file or folder with the desktop's default application.
+pub const OPEN_CMD: &str = if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
 pub const DARK_THEME: &str = include_str!("../../../themes/dark.json");
 pub const LIGHT_THEME: &str = include_str!("../../../themes/light.json");
 
@@ -77,7 +84,7 @@ fn b(l: &str, a: &str) -> ButtonCfg {
 }
 
 pub fn default_keys() -> BTreeMap<String, String> {
-    [
+    let m: BTreeMap<String, String> = [
         ("F2", "rename"),
         ("Shift+F6", "rename"),
         ("F3", "view"),
@@ -149,7 +156,14 @@ pub fn default_keys() -> BTreeMap<String, String> {
     ]
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect()
+    .collect();
+    #[cfg(target_os = "macos")]
+    let m = {
+        let mut m = m;
+        m.insert("Ctrl+Q".into(), "quit".into());
+        m
+    };
+    m
 }
 
 impl Default for Config {
@@ -162,8 +176,8 @@ impl Default for Config {
             tray: true,
             quick_search_letters: true,
             internal_viewer: true,
-            viewer: "xdg-open".into(),
-            editor: "xdg-open".into(),
+            viewer: OPEN_CMD.into(),
+            editor: OPEN_CMD.into(),
             terminal_open: vec![],
             terminal_run: vec![],
             confirm_delete: true,

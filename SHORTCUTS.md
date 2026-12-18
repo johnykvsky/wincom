@@ -1,9 +1,11 @@
 # wincom keyboard shortcuts
 
 These are the default keys. They follow Total Commander and Double Commander. You can change any key in the main
-window in `~/.config/wincom/config.json`, in the `keys` section: `"Ctrl+F5": "sort_date"` binds a key, and an empty
+window in `~/.config/wincom/config.json` (on macOS `~/Library/Application Support/wincom/config.json`), in the `keys` section: `"Ctrl+F5": "sort_date"` binds a key, and an empty
 string unbinds a default (`"Alt+F4": ""`). The action names are listed in the last column. Keys marked *fixed* are
 built in and cannot be rebound.
+
+On macOS, `Ctrl+` in the tables below means `Cmd` (`⌘`) — the primary modifier — and `Cmd+Q` also quits.
 
 ## Files
 

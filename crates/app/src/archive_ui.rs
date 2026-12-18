@@ -199,7 +199,7 @@ impl App {
                 }
                 r
             }
-            OpenHow::Open => self.run_tool("xdg-open", f),
+            OpenHow::Open => self.run_tool(wincom_core::config::OPEN_CMD, f),
         };
         if let Err(e) = res {
             self.msg("Error", e.to_string());
