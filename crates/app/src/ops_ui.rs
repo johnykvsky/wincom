@@ -14,6 +14,22 @@ impl App {
         self.queue.tick();
     }
 
+    /// Unselects these files and folders in every tab that shows their folder.
+    fn unselect(&mut self, paths: &[PathBuf]) {
+        for t in self.panels.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
+            let names: Vec<String> = t
+                .entries
+                .iter()
+                .filter(|e| t.selected.contains(&e.name))
+                .filter(|e| t.loc.entry_path(e).is_some_and(|p| paths.contains(&p)))
+                .map(|e| e.name.clone())
+                .collect();
+            for n in &names {
+                t.selected.remove(n);
+            }
+        }
+    }
+
     pub(super) fn poll_queue(&mut self) {
         let finished = self.queue.tick();
         // a password that turned out wrong is forgotten: the next try asks again
@@ -30,6 +46,14 @@ impl App {
                 {
                     wincom_core::archive::forget_password(&a.path);
                 }
+            }
+        }
+        if self.cfg.clear_selection_after_copy {
+            for f in finished
+                .iter()
+                .filter(|f| f.kind == OpKind::Copy && !f.failed)
+            {
+                self.unselect(&f.sources);
             }
         }
         if !finished.is_empty() {

@@ -77,6 +77,8 @@ pub struct Finished {
     pub id: u64,
     pub kind: OpKind,
     pub failed: bool,
+    /// what the job worked on (see [`Job::sources`])
+    pub sources: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -237,6 +239,7 @@ impl Queue {
                     id: j.id,
                     kind: j.kind,
                     failed: j.state == JobState::Failed,
+                    sources: j.sources.clone(),
                 });
                 continue;
             }

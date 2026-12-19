@@ -38,6 +38,8 @@ pub struct Config {
     /// Space (`toggle_select`) moves the cursor to the next item after selecting. Insert (`select_down`)
     /// always moves.
     pub space_moves_down: bool,
+    /// After a copy finishes without problems, the copied items are no longer selected.
+    pub clear_selection_after_copy: bool,
     /// Commands for F3 / F4. `{file}` is replaced by the path; otherwise the path is appended.
     /// F3 opens the built-in text/hex viewer; set false to use `viewer` instead.
     pub internal_viewer: bool,
@@ -179,6 +181,7 @@ impl Default for Config {
             tray: true,
             quick_search_letters: true,
             space_moves_down: false,
+            clear_selection_after_copy: false,
             internal_viewer: true,
             viewer: OPEN_CMD.into(),
             editor: OPEN_CMD.into(),

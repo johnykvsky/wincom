@@ -86,10 +86,25 @@ impl App {
                 if queued {
                     ok = true;
                 }
-                win(title).show(ctx, |ui| {
+                // wide enough for the whole text (long names, paths), within the window. The width is
+                // pinned (min = max): egui windows remember their size and only ever grow, so after a long
+                // name the next short one would get a wide window around a narrow field.
+                let style = ctx.global_style();
+                let font = egui::TextStyle::Body.resolve(&style);
+                let text_w = ctx.fonts_mut(|f| {
+                    f.layout_no_wrap(text.clone(), font, egui::Color32::WHITE)
+                        .size()
+                        .x
+                });
+                let max_w = (ctx.content_rect().width() * 0.9 - 40.0).max(460.0);
+                let width = (text_w + 24.0).clamp(460.0, max_w);
+                let outer = width + egui::Frame::window(&style).total_margin().sum().x;
+                let window = win(title).min_width(outer).max_width(outer);
+                window.show(ctx, |ui| {
+                    ui.set_width(width);
                     ui.label(label.as_str());
                     let out = egui::TextEdit::singleline(text)
-                        .desired_width(460.0)
+                        .desired_width(width)
                         .password(matches!(kind, InputKind::Password(..)))
                         .show(ui);
                     if *first {
