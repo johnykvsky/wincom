@@ -1,5 +1,4 @@
-//! Extracting entries of an archive into a folder. Archives are untrusted input; the rules (see
-//! `docs.local/ARCHIVE.md`):
+//! Extracting entries of an archive into a folder. Archives are untrusted input; the rules:
 //! 1. nothing is written outside the target folder: unsafe paths never get into the index, and every folder
 //!    on the way is created here and checked with `symlink_metadata` - never written through a symlink;
 //! 2. symlinks that point outside the target folder are not created (reported);

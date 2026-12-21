@@ -1,6 +1,6 @@
 //! Archives as folders: ZIP, tar (plain, gzip, bzip2, xz, zstd) and 7z, all in pure Rust.
 //!
-//! Performance rules (see `docs.local/ARCHIVE.md`), so that browsing normal folders never pays for archives:
+//! Performance rules, so that browsing normal folders never pays for archives:
 //! 1. Nothing here runs while a normal folder is listed. Panels may use [`looks_like_archive`] (the name only);
 //!    [`detect`] reads the file and is meant for the one file the user acts on (Enter, F3, F5).
 //! 2. Archive state lives in [`Archive`] (held by a tab while it shows the archive), never in every
