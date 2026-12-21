@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 wincom-core = { path = "../core" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-dirs = "6"
+dirs = "7"
 egui-phosphor = { version = "0.15", default-features = false, features = ["regular"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -15,7 +15,7 @@ ksni = { version = "0.3", default-features = false, features = ["blocking", "asy
 
 [target.'cfg(target_os = "macos")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
-fontdb = "0.16"
+fontdb = "0.24"
 tray-icon = "0.28"
 # same versions eframe uses: the winit builder hook (no default menu) and the Dock activation policy
 winit = { version = "0.30", default-features = false }

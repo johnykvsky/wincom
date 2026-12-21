@@ -11,7 +11,7 @@ AUTOSTART := $(HOME)/.config/autostart/wincom.desktop
 endif
 
 .DEFAULT_GOAL := help
-.PHONY: help build debug run run-debug test test-fat check fmt lint clean distclean install uninstall mac-app mac-install uninstall-mac validate reset-config
+.PHONY: help build debug run run-debug test test-fat check fmt lint packages clean distclean install uninstall mac-app mac-install uninstall-mac validate reset-config
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-14s %s\n",$$1,$$2}'
@@ -49,6 +49,9 @@ fmt: ## Format the code
 
 lint: ## Clippy with warnings as errors
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
+
+packages: ## List newer versions of dependencies (changes nothing)
+	@CARGO="$(CARGO)" sh scripts/packages.sh .
 
 clean: ## Remove build artifacts (target/ and dist/)
 	$(CARGO) clean
