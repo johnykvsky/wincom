@@ -41,9 +41,8 @@ fn group_name(gid: u32) -> String {
     }
 }
 fn ts(secs: i64) -> Option<SystemTime> {
-    u64::try_from(secs)
-        .ok()
-        .map(|s| UNIX_EPOCH + Duration::from_secs(s))
+    let s = u64::try_from(secs).ok()?;
+    crate::entry::sane_time(UNIX_EPOCH.checked_add(Duration::from_secs(s)))
 }
 
 pub fn stat(path: &Path) -> io::Result<Props> {

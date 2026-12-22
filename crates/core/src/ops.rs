@@ -10,7 +10,7 @@ use crate::fsx;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
@@ -149,7 +149,10 @@ impl Progress {
         }
     }
     pub(crate) fn err(&self, msg: String) {
-        self.errors.lock().unwrap().push(msg);
+        self.errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(msg);
     }
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
@@ -216,9 +219,9 @@ impl Progress {
             src: o.path.to_path_buf(),
             dst: dst.to_path_buf(),
             src_size: o.size,
-            src_mtime: o.mtime,
+            src_mtime: crate::entry::sane_time(o.mtime),
             dst_size: dm.as_ref().map(|m| m.len()).unwrap_or(0),
-            dst_mtime: dm.as_ref().and_then(|m| m.modified().ok()),
+            dst_mtime: crate::entry::sane_time(dm.as_ref().and_then(|m| m.modified().ok())),
             suggested: unique_name(dst)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -348,7 +351,16 @@ pub(crate) fn start_worker(
 ) -> Arc<Progress> {
     let p2 = p.clone();
     let worker = move || {
-        work(&p2);
+        // a bug (or a damaged archive that trips a decoder) must not leave the operation running forever
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&p2)));
+        if let Err(e) = r {
+            let why = e
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| e.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown");
+            p2.err(format!("the operation stopped: internal error ({why})"));
+        }
         p2.finished.store(true, Relaxed);
     };
     // folder trees are walked recursively: a roomy stack makes even PATH_MAX-deep trees safe
@@ -363,13 +375,18 @@ pub(crate) fn start_worker(
     p
 }
 
-fn tree_size(p: &Path) -> u64 {
-    let Ok(md) = fs::symlink_metadata(p) else {
+/// Size of everything in `path`; stops early (with a partial sum) when the operation is cancelled.
+fn tree_size(path: &Path, p: &Progress) -> u64 {
+    p.pause_point();
+    if p.cancelled() {
+        return 0;
+    }
+    let Ok(md) = fs::symlink_metadata(path) else {
         return 0;
     };
     if md.is_dir() {
-        fs::read_dir(p)
-            .map(|rd| rd.flatten().map(|e| tree_size(&e.path())).sum())
+        fs::read_dir(path)
+            .map(|rd| rd.flatten().map(|e| tree_size(&e.path(), p)).sum())
             .unwrap_or(0)
     } else {
         md.len()
@@ -387,18 +404,38 @@ fn same_file(src: &Path, dst: &Path) -> bool {
 
 const PART_PREFIX: &str = ".wincom_part_";
 
+/// Tells this computer from others that share a network folder (a hash of its name and machine id).
+fn host_id() -> u64 {
+    static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        let mut name = [0u8; 256];
+        unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) };
+        let machine = fs::read("/etc/machine-id").unwrap_or_default();
+        // FNV-1a
+        name.iter()
+            .chain(&machine)
+            .fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+                (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+            })
+    })
+}
+
 /// A new name next to `dst` for data that is still being written.
 pub(crate) fn part_path(dst: &Path) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     dst.with_file_name(format!(
-        "{PART_PREFIX}{}_{}",
+        "{PART_PREFIX}{:016x}-{}_{}",
+        host_id(),
         std::process::id(),
         N.fetch_add(1, Relaxed)
     ))
 }
 
 /// Removes half-written files left in `dir` by a wincom that crashed or was killed
-/// (`.wincom_part_<pid>_<n>` of a process that no longer runs). Returns how many were removed.
+/// (`.wincom_part_<host>-<pid>_<n>` of a process that no longer runs). Returns how many were removed.
+///
+/// Another computer's parts in a shared folder are left alone: whether its processes run cannot be seen from
+/// here. Parts of older versions do not say whose they are, so they go only after a day without a write.
 pub fn clean_stale_parts(dir: &Path) -> usize {
     let Ok(rd) = fs::read_dir(dir) else { return 0 };
     let me = std::process::id();
@@ -408,9 +445,24 @@ pub fn clean_stale_parts(dir: &Path) -> usize {
         let Some(rest) = name.to_str().and_then(|s| s.strip_prefix(PART_PREFIX)) else {
             continue;
         };
-        let Some(pid) = rest.split('_').next().and_then(|s| s.parse::<u32>().ok()) else {
+        let owner = rest.split('_').next().unwrap_or("");
+        let (host, pid) = match owner.split_once('-') {
+            Some((h, pid)) => (Some(h), pid),
+            None => (None, owner),
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
             continue;
         };
+        let ours = match host {
+            Some(h) => u64::from_str_radix(h, 16) == Ok(host_id()),
+            None => e
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 24 * 3600)),
+        };
+        if !ours {
+            continue;
+        }
         let is_file = e
             .file_type()
             .map(|t| t.is_file() || t.is_symlink())
@@ -466,7 +518,14 @@ fn run(kind: OpKind, sources: &[PathBuf], dest: Option<&Path>, p: &Progress) {
             if dest.is_dir() {
                 clean_stale_parts(dest);
             }
-            let sizes: Vec<u64> = sources.iter().map(|s| tree_size(s)).collect();
+            let mut sizes = Vec::with_capacity(sources.len());
+            for s in sources {
+                p.set_current(s);
+                sizes.push(tree_size(s, p));
+                if p.cancelled() {
+                    return;
+                }
+            }
             p.bytes_total.store(sizes.iter().sum(), Relaxed);
             if let Err(e) = check_space(kind, sources, &sizes, dest) {
                 p.err(e);
@@ -715,7 +774,7 @@ fn move_one(src: &Path, target: &Path, size: Option<u64>, p: &Progress, walk: &m
         Ok(()) => {
             // measured only now: a nested item that ends up copied (another filesystem) is counted while
             // copying, and walking it up front at every level would stat each file once per parent folder
-            let size = size.unwrap_or_else(|| tree_size(target));
+            let size = size.unwrap_or_else(|| tree_size(target, p));
             p.bytes_done.fetch_add(size, Relaxed);
         }
         // the target exists (merge folders / resolve file conflicts) or is on another filesystem
@@ -795,7 +854,7 @@ fn copy_dir(
                     Resolved::Overwrite => break false,
                     Resolved::Skip => {
                         p.skipped.fetch_add(1, Relaxed);
-                        p.bytes_done.fetch_add(tree_size(src), Relaxed);
+                        p.bytes_done.fetch_add(tree_size(src, p), Relaxed);
                         return;
                     }
                     Resolved::To(t) => dst = t,
@@ -1168,7 +1227,17 @@ fn copy_file(
             .or_else(|_| std::os::unix::fs::fchown(&w, None, Some(md.gid())));
     }
     copy_xattrs(src, dst);
-    let _ = w.set_permissions(md.permissions()); // after chown, which may clear setuid bits (FAT refuses some)
+    // setuid / setgid mean "run as the owner": they stay only while the owner does (a move that could keep it),
+    // or a copy of somebody else's program would run as whoever copied it
+    let mut mode = md.mode() & 0o7777;
+    let now = w.metadata()?;
+    if !keep_owner || now.uid() != md.uid() {
+        mode &= !0o4000;
+    }
+    if !keep_owner || now.gid() != md.gid() {
+        mode &= !0o2000;
+    }
+    let _ = w.set_permissions(fs::Permissions::from_mode(mode)); // after chown, which may clear those bits
     if let Ok(t) = md.modified() {
         let _ = w.set_modified(t);
     }
@@ -1765,16 +1834,77 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn a_copy_is_not_setuid() {
+        let d = tmp("setuid");
+        let src = d.join("prog");
+        fs::write(&src, "x").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o6755)).unwrap();
+        fs::create_dir(d.join("out")).unwrap();
+        let p = Arc::new(Progress::new(Policy::Ask));
+        let dest = Some(d.join("out"));
+        spawn_with(p.clone(), OpKind::Copy, vec![src.clone()], dest);
+        while !p.finished.load(Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mode = |f: &Path| fs::metadata(f).unwrap().mode() & 0o7777;
+        assert_eq!(mode(&d.join("out/prog")), 0o755);
+        assert_eq!(mode(&src), 0o6755);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_crash_ends_the_operation_with_an_error() {
+        let p = Arc::new(Progress::new(Policy::Ask));
+        start_worker(p.clone(), |_| panic!("boom"));
+        for _ in 0..1000 {
+            if p.finished.load(Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(p.finished.load(Relaxed));
+        assert!(p.errors.lock().unwrap()[0].contains("boom"));
+    }
+
+    #[test]
+    fn a_cancelled_scan_stops() {
+        let d = tmp("scan");
+        fs::write(d.join("f"), "12345").unwrap();
+        let p = Progress::new(Policy::Ask);
+        assert_eq!(tree_size(&d, &p), 5);
+        p.cancel.store(true, Relaxed);
+        assert_eq!(tree_size(&d, &p), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// Leftovers of a crashed wincom are removed; parts of a running one (ours) are not.
     #[test]
     fn stale_parts_are_cleaned() {
         let d = tmp("parts");
-        fs::write(d.join(".wincom_part_999999999_0"), "junk").unwrap();
-        let mine = format!(".wincom_part_{}_7", std::process::id());
-        fs::write(d.join(&mine), "busy").unwrap();
-        fs::write(d.join(".wincom_part_notapid"), "user file").unwrap();
-        assert_eq!(clean_stale_parts(&d), 1);
-        assert!(d.join(&mine).exists() && d.join(".wincom_part_notapid").exists());
+        let (host, pid) = (host_id(), std::process::id());
+        let dead = format!(".wincom_part_{host:016x}-999999999_0");
+        let old = ".wincom_part_999999999_0"; // by a version that did not write the host
+        let keep = [
+            format!(".wincom_part_{host:016x}-{pid}_7"),
+            // another computer's, in a shared folder
+            format!(".wincom_part_{:016x}-999999999_0", host ^ 1),
+            ".wincom_part_999999999_1".to_string(), // no host, and written just now
+            ".wincom_part_notapid".to_string(),
+        ];
+        for n in keep.iter().map(String::as_str).chain([dead.as_str(), old]) {
+            fs::write(d.join(n), "x").unwrap();
+        }
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        let f = fs::File::options().write(true).open(d.join(old)).unwrap();
+        f.set_modified(long_ago).unwrap();
+        assert_eq!(clean_stale_parts(&d), 2);
+        assert!(!d.join(&dead).exists() && !d.join(old).exists());
+        assert!(keep.iter().all(|n| d.join(n).exists()));
+        let part = part_path(&d.join("f"));
+        assert!(part
+            .to_string_lossy()
+            .contains(&format!("{host:016x}-{pid}_")));
         let _ = fs::remove_dir_all(&d);
     }
 

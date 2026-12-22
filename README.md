@@ -57,7 +57,7 @@ owner:group, exact size and modification time. Turn it off with `"status_bar": f
 - **Columns** (per panel): drag the borders in the header to resize; right-click the header to show/hide Ext, Size, Date, Attr and to show
   **exact sizes** (`1 234 567`). Name fills the free space until you resize it; the last visible column stretches.
   **Back to default sizes**: double-click a border (that column) or right-click the header -> *Reset column widths* (all columns of that panel).
-  Columns, sort order and direction are remembered per panel in `state.json` (like tabs and the splitter, saved when you exit normally).
+  Columns, sort order and direction are remembered per panel in `state.json` (like tabs and the splitter, saved a few seconds after a change and on exit).
 - **Terminal**: **Tools -> Open terminal here** (and Ctrl+Shift+T) opens a terminal in the current folder, using `terminal_open`.
 
 ## Mouse and hidden gestures

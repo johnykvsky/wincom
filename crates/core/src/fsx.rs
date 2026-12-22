@@ -247,6 +247,38 @@ pub fn sync_dir(dir: &Path) {
     }
 }
 
+/// Opens a regular file for reading. A pipe, socket or device is refused: opening a pipe would wait until
+/// somebody writes to it (forever, usually), and reading a device may never end.
+pub fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let refuse = || io::Error::other("not a regular file (pipe, socket or device)");
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(refuse());
+    }
+    // O_NONBLOCK (no effect on regular files): never waits, even if a pipe took the file's place just now
+    let f = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(refuse());
+    }
+    Ok(f)
+}
+
+/// Runs `f` on its own thread and waits for it at most `limit`; `None` when it takes longer. For small disk
+/// checks made by the UI: on a network drive that stopped answering they would block for minutes.
+pub fn within<T: Send + 'static>(
+    limit: std::time::Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit).ok()
+}
+
 /// Is the process `pid` still running?
 pub fn pid_alive(pid: u32) -> bool {
     let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
@@ -282,6 +314,30 @@ mod tests {
         rename_noreplace(&d.join("a"), &d.join("c")).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("c")).unwrap(), "A");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pipes_are_refused_without_waiting() {
+        let d = tmp("pipe");
+        let p = d.join("pipe.zip");
+        let c = cstr(&p).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let limit = std::time::Duration::from_secs(5);
+        let (a, b, c) = (p.clone(), p.clone(), p.clone());
+        assert!(within(limit, move || open_regular(&a).is_err()).unwrap());
+        assert!(within(limit, move || crate::viewer::Doc::open(&b).is_err()).unwrap());
+        assert!(within(limit, move || crate::archive::detect(&c).is_none()).unwrap());
+        std::fs::write(d.join("f"), "x").unwrap();
+        assert!(open_regular(&d.join("f")).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn within_gives_up() {
+        use std::time::Duration;
+        assert_eq!(within(Duration::from_secs(5), || 1), Some(1));
+        let slow = || std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(within(Duration::from_millis(10), slow), None);
     }
 
     #[test]

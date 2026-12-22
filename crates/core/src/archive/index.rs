@@ -57,11 +57,34 @@ pub(crate) struct Meta {
     pub encrypted: bool,
 }
 
+/// An entry that is not listed and so never extracted.
+#[derive(Clone, Debug)]
+pub struct Rejected {
+    /// as the archive has it
+    path: Vec<u8>,
+    why: String,
+}
+
+impl Rejected {
+    /// Does its path start with the folder `dir` (real names, `/`-separated)?
+    pub fn is_inside(&self, dir: &[u8]) -> bool {
+        self.path
+            .strip_prefix(dir)
+            .is_some_and(|r| r.first() == Some(&b'/'))
+    }
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: {}", String::from_utf8_lossy(&self.path), self.why)
+    }
+}
+
 #[derive(Debug)]
 pub struct Index {
     nodes: Vec<Node>,
     /// Entries that are not listed, with the reason (unsafe paths, unsupported entry types).
-    pub rejected: Vec<String>,
+    pub rejected: Vec<Rejected>,
 }
 
 pub const ROOT: usize = 0;
@@ -103,6 +126,17 @@ impl Index {
         parts.join("/")
     }
 
+    /// The path of `n` inside the archive, by real names.
+    pub fn raw_path(&self, mut n: usize) -> Vec<u8> {
+        let mut parts = vec![];
+        while n != ROOT {
+            parts.push(self.nodes[n].raw());
+            n = self.nodes[n].parent;
+        }
+        parts.reverse();
+        parts.join(&b'/')
+    }
+
     /// The nodes in `n`'s subtree (with `n`), parents before children.
     pub fn subtree(&self, n: usize) -> Vec<usize> {
         let mut out = vec![n];
@@ -114,12 +148,12 @@ impl Index {
         out
     }
 
-    /// Total size of the files in `n`'s subtree.
     /// Is anything in or below `n` encrypted?
     pub fn any_encrypted(&self, n: usize) -> bool {
         self.subtree(n).into_iter().any(|k| self.nodes[k].encrypted)
     }
 
+    /// Total size of the files in `n`'s subtree.
     pub fn tree_size(&self, n: usize) -> u64 {
         self.subtree(n)
             .into_iter()
@@ -133,7 +167,7 @@ impl Index {
 /// Builds an [`Index`]; the lookup maps it needs are dropped afterwards (only the tree is kept in memory).
 pub(crate) struct Builder {
     nodes: Vec<Node>,
-    rejected: Vec<String>,
+    rejected: Vec<Rejected>,
     /// (parent, raw name) -> the folder node with that name
     dirs: HashMap<(usize, Box<[u8]>), usize>,
     /// (parent, raw name) -> the last non-folder node with that name (tar hard links point at it)
@@ -196,8 +230,10 @@ impl Builder {
     }
 
     pub fn reject(&mut self, path: &[u8], why: &str) {
-        self.rejected
-            .push(format!("{}: {why}", String::from_utf8_lossy(path)));
+        self.rejected.push(Rejected {
+            path: path.strip_prefix(b"./").unwrap_or(path).to_vec(),
+            why: why.to_string(),
+        });
     }
 
     /// A new child of `parent`, with a shown name that is unique there.
@@ -216,7 +252,7 @@ impl Builder {
             kind: meta.kind,
             size: meta.size,
             packed: meta.packed,
-            mtime: meta.mtime,
+            mtime: crate::entry::sane_time(meta.mtime),
             mode: meta.mode,
             encrypted: meta.encrypted,
             entry,
@@ -280,7 +316,8 @@ impl Builder {
             if let Some(&d) = self.dirs.get(&key) {
                 // a folder listed after its contents (or twice): it only brings its own details
                 let n = &mut self.nodes[d];
-                (n.mtime, n.mode, n.entry) = (meta.mtime, meta.mode, Some(entry));
+                n.mtime = crate::entry::sane_time(meta.mtime);
+                (n.mode, n.entry) = (meta.mode, Some(entry));
                 return;
             }
             let d = self.push(cur, last, meta, Some(entry));

@@ -1,4 +1,6 @@
 //! Command-line arguments: `wincom [OPTIONS] [PATH]...`
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,8 +45,8 @@ Options:
 
 If wincom is already running (config option \"single_instance\"), the tabs are opened in that window instead.";
 
-pub fn parse<I: IntoIterator<Item = String>>(args: I, cwd: &Path) -> Parsed {
-    let abs = |s: &str| {
+pub fn parse<I: IntoIterator<Item = OsString>>(args: I, cwd: &Path) -> Parsed {
+    let abs = |s: &OsStr| {
         let p = PathBuf::from(s);
         if p.is_absolute() {
             p
@@ -57,17 +59,21 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I, cwd: &Path) -> Parsed {
     let mut only_paths = false;
     let mut hidden = false;
     while let Some(a) = it.next() {
-        if only_paths || !a.starts_with('-') || a == "-" {
+        if only_paths || !a.as_bytes().starts_with(b"-") || a == "-" {
             reqs.push(Req {
                 target: Target::Active,
                 path: abs(&a),
             });
             continue;
         }
-        let (flag, inline) = match a.split_once('=') {
-            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
-            _ => (a.clone(), None),
+        // paths need not be valid UTF-8, so only the option's name becomes text
+        let b = a.as_bytes();
+        let eq = b.iter().position(|&c| c == b'=');
+        let (flag, inline) = match eq.filter(|_| b.starts_with(b"--")) {
+            Some(i) => (&b[..i], Some(OsStr::from_bytes(&b[i + 1..]).to_os_string())),
+            None => (b, None),
         };
+        let flag = String::from_utf8_lossy(flag).into_owned();
         match flag.as_str() {
             "--" => only_paths = true,
             "--hidden" => hidden = true,
@@ -87,7 +93,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I, cwd: &Path) -> Parsed {
                     path: abs(&v),
                 });
             }
-            _ => return Parsed::Error(format!("unknown option {a}\n\n{USAGE}")),
+            _ => {
+                return Parsed::Error(format!("unknown option {}\n\n{USAGE}", a.to_string_lossy()))
+            }
         }
     }
     Parsed::Run { reqs, hidden }
@@ -97,8 +105,22 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I, cwd: &Path) -> Parsed {
 mod tests {
     use super::*;
     fn p(a: &[&str]) -> Parsed {
-        parse(a.iter().map(|s| s.to_string()), Path::new("/home/u"))
+        parse(a.iter().map(OsString::from), Path::new("/home/u"))
     }
+    #[test]
+    fn paths_need_not_be_utf8() {
+        let raw = |b: &[u8]| OsStr::from_bytes(b).to_os_string();
+        let args = [raw(b"/a\xff"), raw(b"--left=/b\xff")];
+        let Parsed::Run { reqs, .. } = parse(args, Path::new("/")) else {
+            panic!()
+        };
+        assert_eq!(reqs[0].path.as_os_str(), OsStr::from_bytes(b"/a\xff"));
+        assert_eq!(reqs[1].path.as_os_str(), OsStr::from_bytes(b"/b\xff"));
+        assert_eq!(reqs[1].target, Target::Left);
+        let bad = parse([raw(b"--\xff")], Path::new("/"));
+        assert!(matches!(bad, Parsed::Error(_)));
+    }
+
     #[test]
     fn parsing() {
         assert_eq!(p(&["--version"]), Parsed::Version);

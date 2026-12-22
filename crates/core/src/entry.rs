@@ -142,11 +142,24 @@ fn make_entry(
 ) -> Entry {
     Entry {
         size: md.len(),
-        mtime: md.modified().ok(),
+        mtime: sane_time(md.modified().ok()),
         mode: md.permissions().mode(),
         unknown: false,
         ..bare_entry(name, raw, is_link, is_dir)
     }
+}
+
+/// `t`, unless it is so far off (over 250 000 years) that it cannot be shown as a date: damaged archives and
+/// some filesystems hold such times, and the date library panics on them.
+pub fn sane_time(t: Option<SystemTime>) -> Option<SystemTime> {
+    const LIMIT: u64 = 8_000_000_000_000;
+    t.filter(|t| {
+        let off = match t.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => d,
+            Err(e) => e.duration(),
+        };
+        off.as_secs() < LIMIT
+    })
 }
 
 /// Reads a directory (no `..` entry, unsorted).

@@ -54,6 +54,28 @@ jobs:
           WINCOM_TEST_FAT=/mnt/wc_fat WINCOM_TEST_EXFAT=/mnt/wc_exfat \
             cargo test -p wincom-core --test fat --locked -- --nocapture
 
+  audit:
+    name: Formatting and known vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      # dependencies with security advisories (https://rustsec.org)
+      - name: Known vulnerabilities
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+
   macos:
     name: macOS clippy and tests
     runs-on: macos-latest

@@ -35,15 +35,54 @@ fn archive(path: &Path, codec: Codec) -> io::Result<tar::Archive<Box<dyn Read>>>
     Ok(tar::Archive::new(decoder(codec, File::open(path)?)?))
 }
 
+/// A header's modification time. Times before 1970 are stored as negative numbers (two's complement).
+fn time(secs: u64) -> Option<SystemTime> {
+    let secs = secs as i64;
+    let off = Duration::from_secs(secs.unsigned_abs());
+    if secs < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(off)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(off)
+    }
+}
+
+/// The real name of a sparse file stored in GNU tar's pax format. Its data is mixed with a map of the holes,
+/// which the tar reader does not decode: extracted as it is, the file would be garbage.
+fn pax_sparse_name(e: &mut tar::Entry<Box<dyn Read>>) -> io::Result<Option<Vec<u8>>> {
+    let mut name = e.path_bytes().into_owned();
+    let mut sparse = false;
+    if let Some(ext) = e.pax_extensions()? {
+        for x in ext {
+            let x = x?;
+            sparse |= x.key_bytes().starts_with(b"GNU.sparse.");
+            if x.key_bytes() == b"GNU.sparse.name" {
+                name = x.value_bytes().to_vec();
+            }
+        }
+    }
+    Ok(sparse.then_some(name))
+}
+
 pub(super) fn index(path: &Path, codec: Codec) -> io::Result<Index> {
     let mut b = Builder::new();
     let mut ar = archive(path, codec)?;
     for (i, e) in ar.entries()?.enumerate() {
-        let e = e?;
+        let mut e = e?;
+        // settings for the whole archive (every `git archive` has one), not a file
+        if e.header().entry_type().is_pax_global_extensions() {
+            continue;
+        }
+        if let Some(name) = pax_sparse_name(&mut e)? {
+            b.reject(&name, "sparse file in the pax format - not supported");
+            continue;
+        }
         let h = e.header();
         let name = e.path_bytes().into_owned();
         let kind = match h.entry_type() {
-            tar::EntryType::Regular | tar::EntryType::Continuous => Kind::File,
+            // a sparse file reads as a whole one: the reader fills its holes with zeros
+            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
+                Kind::File
+            }
             tar::EntryType::Directory => Kind::Dir,
             tar::EntryType::Symlink => Kind::Symlink(e.link_name_bytes().map(|l| l.into_owned())),
             tar::EntryType::Link => {
@@ -63,10 +102,7 @@ pub(super) fn index(path: &Path, codec: Codec) -> io::Result<Index> {
             kind,
             size,
             packed: e.size(),
-            mtime: h
-                .mtime()
-                .ok()
-                .map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
+            mtime: h.mtime().ok().and_then(time),
             mode: h.mode().unwrap_or(0) & 0o7777,
             encrypted: false,
         };

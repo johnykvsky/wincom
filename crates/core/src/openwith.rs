@@ -198,7 +198,7 @@ pub fn apps_for(all: &[App], mime: &str, default_id: Option<&str>) -> Vec<App> {
 }
 
 /// Splits like a shell would for the simple quoting used in Exec lines.
-fn split_args(s: &str) -> Vec<String> {
+pub fn split_args(s: &str) -> Vec<String> {
     let (mut out, mut cur, mut q, mut has) = (vec![], String::new(), None::<char>, false);
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {

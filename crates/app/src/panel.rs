@@ -3,6 +3,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use wincom_core::config::PanelView;
@@ -66,11 +67,14 @@ pub struct Tab {
     pub want_scroll: bool,
     pub offset: f32,
     pub view_h: f32,
+    row_h: f32,
     pub page_rows: usize,
     /// background folder-size calculations, by entry name
     pub size_jobs: HashMap<String, Arc<SizeJob>>,
-    /// directory load running on a worker thread (big folders): receiver + the name to put the cursor on
-    pub loading: Option<(std::sync::mpsc::Receiver<Loaded>, Option<String>)>,
+    /// directory load running on a worker thread (big folders)
+    pub loading: Option<Loading>,
+    /// a look at the folder's time stamp, running on a worker thread
+    mtime_check: Option<Receiver<(Location, Option<SystemTime>)>>,
     /// the folder changed while it was loading: load it once more afterwards
     stale: bool,
     /// the archive this tab shows (kept while it shows it: the archive cache never drops it meanwhile)
@@ -87,6 +91,24 @@ const HISTORY_MAX: usize = 100;
 
 /// How long the UI waits for a folder before showing "Loading...".
 pub const QUICK_LOAD: Duration = Duration::from_millis(30);
+
+pub struct Loading {
+    rx: Receiver<Loaded>,
+    /// the name to put the cursor on
+    keep: Option<String>,
+    /// where the cursor was when the load started: once the user has moved it, `keep` no longer counts
+    from: Option<String>,
+}
+
+/// How long the UI waits to learn whether a place exists before it goes there anyway.
+const EXISTS_WAIT: Duration = Duration::from_millis(500);
+
+/// Does `loc` exist? Yes when the disk does not say in time (a network drive that stopped answering): its
+/// listing then loads in the background and shows the error, instead of the window freezing here.
+pub fn exists(loc: &Location) -> bool {
+    let l = loc.clone();
+    wincom_core::fsx::within(EXISTS_WAIT, move || l.exists()).unwrap_or(true)
+}
 
 pub struct Loaded {
     loc: Location,
@@ -112,9 +134,11 @@ impl Tab {
             want_scroll: true,
             offset: 0.0,
             view_h: 400.0,
+            row_h: 20.0,
             page_rows: 20,
             size_jobs: HashMap::new(),
             loading: None,
+            mtime_check: None,
             stale: false,
             archive: None,
             back: vec![],
@@ -221,7 +245,7 @@ impl Tab {
             .collect()
     }
 
-    /// Re-reads the directory. `keep` = name to put the cursor on (default: the current one).
+    /// Re-reads the directory. `keep` = name to put the cursor on (default: where the cursor is by then).
     /// Runs on a worker thread; small folders still finish within ~30 ms and are applied immediately,
     /// big ones show "Loading..." and are applied by `poll_load` when ready.
     pub fn reload(&mut self, show_hidden: bool, keep: Option<String>) {
@@ -232,7 +256,12 @@ impl Tab {
     /// Starts the load without waiting for it.
     pub fn start_reload(&mut self, show_hidden: bool, keep: Option<String>) {
         self.stale = false;
-        let keep = keep.or_else(|| self.current().map(|e| e.name.clone()));
+        let from = self.current().map(|e| e.name.clone());
+        // a load that is replaced hands on the name it was to put the cursor on
+        let keep = keep.or_else(|| {
+            let old = self.loading.take()?;
+            old.keep.filter(|_| old.from == from)
+        });
         let (tx, rx) = std::sync::mpsc::channel();
         let (loc, sort) = (self.loc.clone(), self.sort);
         std::thread::spawn(move || {
@@ -252,15 +281,16 @@ impl Tab {
                 space,
             });
         });
-        self.loading = Some((rx, keep)); // replaces (and so abandons) any older load
+        self.loading = Some(Loading { rx, keep, from }); // replaces (and so abandons) any older load
     }
 
     /// Waits until `deadline` for a running load, so that quick ones show up without a "Loading..." flash.
     pub fn wait_load(&mut self, deadline: Instant) {
-        let Some((rx, _)) = &self.loading else { return };
-        if let Ok(l) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            let (_, keep) = self.loading.take().unwrap();
-            self.apply(l, keep);
+        let Some(j) = &self.loading else { return };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Ok(l) = j.rx.recv_timeout(left) {
+            let j = self.loading.take().unwrap();
+            self.apply(l, j.keep, j.from);
         }
     }
 
@@ -276,13 +306,13 @@ impl Tab {
 
     /// Applies a finished background load. Returns true when something was applied.
     pub fn poll_load(&mut self, show_hidden: bool) -> bool {
-        let Some((rx, _)) = &self.loading else {
+        let Some(j) = &self.loading else {
             return false;
         };
-        match rx.try_recv() {
+        match j.rx.try_recv() {
             Ok(l) => {
-                let (_, keep) = self.loading.take().unwrap();
-                self.apply(l, keep);
+                let j = self.loading.take().unwrap();
+                self.apply(l, j.keep, j.from);
                 if self.stale {
                     self.reload(show_hidden, None);
                 }
@@ -291,15 +321,57 @@ impl Tab {
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
             Err(_) => {
                 self.loading = None;
+                self.error = Some("internal error while reading this folder".into());
                 false
             }
         }
     }
 
-    fn apply(&mut self, l: Loaded, keep: Option<String>) {
+    /// Looks, on a worker thread, whether the folder changed since it was listed; [`Tab::poll_check`] reloads it.
+    pub fn check_changed(&mut self) {
+        if self.loading.is_some() || self.mtime_check.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let loc = self.loc.clone();
+        std::thread::spawn(move || {
+            let m = loc.mtime();
+            let _ = tx.send((loc, m));
+        });
+        self.mtime_check = Some(rx);
+    }
+
+    pub fn poll_check(&mut self, show_hidden: bool) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.mtime_check else { return };
+        let got = rx.try_recv();
+        if !matches!(got, Err(TryRecvError::Empty)) {
+            self.mtime_check = None;
+        }
+        if let Ok((loc, m)) = got {
+            if loc == self.loc && m != self.mtime && self.loading.is_none() {
+                self.reload(show_hidden, None);
+            }
+        }
+    }
+
+    /// Is the cursor's row in view (at least partly)?
+    fn cursor_in_view(&self) -> bool {
+        let top = self.cursor as f32 * self.row_h;
+        top + self.row_h > self.offset && top < self.offset + self.view_h
+    }
+
+    /// Shows a finished load. The cursor goes to `keep`, unless the user has moved it away from `from` since;
+    /// else it stays on its entry. The list scrolls to it only then, or if it was in view: a refresh does not
+    /// undo scrolling with the mouse.
+    fn apply(&mut self, l: Loaded, keep: Option<String>, from: Option<String>) {
         if l.loc != self.loc {
             return;
         }
+        let here = self.current().map(|e| e.name.clone());
+        let keep = keep.filter(|_| here == from);
+        self.want_scroll |= keep.is_some() || self.cursor_in_view();
+        let keep = keep.or(here);
         match l.res {
             Ok(v) => {
                 self.entries = v.entries;
@@ -333,7 +405,6 @@ impl Tab {
         self.cursor = keep
             .and_then(|k| self.entries.iter().position(|e| e.name == k))
             .unwrap_or(self.cursor.min(self.entries.len().saturating_sub(1)));
-        self.want_scroll = true;
     }
 
     pub fn navigate(&mut self, loc: Location, select: Option<String>, show_hidden: bool) {
@@ -366,7 +437,7 @@ impl Tab {
             let Some((loc, name)) = from.pop() else {
                 return false;
             };
-            if !loc.exists() {
+            if !exists(&loc) {
                 continue;
             }
             let here = self.here();
@@ -386,6 +457,8 @@ impl Tab {
             j.cancel.store(true, Relaxed);
         }
         self.size_jobs.clear();
+        self.mtime_check = None;
+        self.loading = None;
         self.loc = loc;
         self.selected.clear();
         self.cursor = 0;
@@ -1191,6 +1264,7 @@ fn list(
     let so = out.inner;
     tab.offset = so.state.clamped_offset().y;
     tab.view_h = so.inner_rect.height();
+    tab.row_h = row_h;
     tab.page_rows = ((tab.view_h / row_h) as usize).max(1);
     if let Some(i) = clicked {
         tab.cursor = i;
@@ -1300,6 +1374,51 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_load_leaves_the_cursor_where_the_user_moved_it() {
+        let d = std::env::temp_dir().join(format!("wincom_cursor_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..100 {
+            std::fs::write(d.join(format!("f{i:03}")), "").unwrap();
+        }
+        let done = |t: &mut Tab| {
+            while t.loading.is_some() {
+                t.poll_load(false);
+            }
+        };
+        let mut t = Tab::new(d.clone().into(), false, Sort::default());
+        done(&mut t);
+        let name = |t: &Tab| t.current().unwrap().name.clone();
+        let find = |t: &Tab, n: &str| t.entries.iter().position(|e| e.name == n).unwrap() as isize;
+        // the user moves while a refresh runs
+        t.set_cursor(find(&t, "f010"));
+        t.start_reload(false, None);
+        t.set_cursor(find(&t, "f015"));
+        done(&mut t);
+        assert_eq!(name(&t), "f015");
+        // a name to go to counts, also when a second load replaces the first ...
+        t.start_reload(false, Some("f050".into()));
+        t.start_reload(false, None);
+        done(&mut t);
+        assert_eq!(name(&t), "f050");
+        // ... but not once the user has moved
+        t.start_reload(false, Some("f050".into()));
+        t.set_cursor(find(&t, "f020"));
+        done(&mut t);
+        assert_eq!(name(&t), "f020");
+        // scrolled away with the mouse: a refresh does not scroll back
+        (t.view_h, t.row_h, t.offset) = (200.0, 20.0, 1500.0);
+        t.want_scroll = false;
+        t.reload(false, None);
+        done(&mut t);
+        assert!(!t.want_scroll);
+        t.offset = 300.0;
+        t.reload(false, None);
+        done(&mut t);
+        assert!(t.want_scroll);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn changes_during_a_load_do_not_restart_it() {
         let d = std::env::temp_dir().join(format!("wincom_panel_{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -1309,7 +1428,11 @@ mod tests {
         }
         // pretend a slow load is running
         let (tx, rx) = std::sync::mpsc::channel();
-        t.loading = Some((rx, None));
+        t.loading = Some(Loading {
+            rx,
+            keep: None,
+            from: None,
+        });
         std::fs::write(d.join("new"), "x").unwrap();
         t.refresh(false);
         t.refresh(false);

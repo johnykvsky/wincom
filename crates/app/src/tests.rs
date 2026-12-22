@@ -384,3 +384,37 @@ fn folder_history_goes_back_and_forward() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Enter in the delete question means Yes, but on a focused button it presses that button.
+#[test]
+fn enter_on_no_does_not_delete() {
+    use dialogs::Confirm::{self, *};
+    let answer = |tabs: usize| {
+        let ctx = egui::Context::default();
+        let mut got = Confirm::Open;
+        for i in 0..tabs + 3 {
+            let key = match i {
+                0 | 1 => None, // the window finds its size first
+                _ if i < tabs + 2 => Some(Key::Tab),
+                _ => Some(Key::Enter),
+            };
+            let events = key.map(|key| Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            });
+            let input = egui::RawInput {
+                events: events.into_iter().collect(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                got = dialogs::ask_delete(ui.ctx(), "Delete", "Delete it?");
+            });
+            out.textures_delta.clear();
+        }
+        got
+    };
+    assert_eq!([0, 1, 2, 3].map(answer), [Yes, Yes, No, Queue]);
+}

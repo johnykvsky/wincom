@@ -218,7 +218,8 @@ impl Read for Feed<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.p.pause_point();
         if self.p.cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            // not `Interrupted`: `io::copy` answers that by trying again, forever
+            return Err(io::Error::other("cancelled"));
         }
         let want = if self.exact {
             buf.len().min(self.left as usize)
@@ -321,7 +322,7 @@ fn zip(items: &[Item], part: &Path, opts: &PackOptions, p: &Progress) -> io::Res
 /// Local time, as ZIP stores it; `None` before 1980 or after 2107 (ZIP's range).
 fn zip_time(t: SystemTime) -> Option<::zip::DateTime> {
     use chrono::{Datelike, Timelike};
-    let l = chrono::DateTime::<chrono::Local>::from(t);
+    let l = chrono::DateTime::<chrono::Local>::from(crate::entry::sane_time(Some(t))?);
     ::zip::DateTime::from_date_and_time(
         u16::try_from(l.year()).ok()?,
         l.month() as u8,
@@ -720,6 +721,30 @@ mod tests {
             assert!(!dest2.exists() && !ops::part_path(&dest2).exists(), "{f:?}");
         }
         fs::set_permissions(src.join("a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cancel_in_the_middle_of_a_file_stops() {
+        let d = tmp("pack_cancel");
+        let big = d.join("big");
+        fs::File::create(&big).unwrap().set_len(8 << 30).unwrap(); // sparse: takes no space
+        for f in PackFormat::ALL {
+            let dest = d.join(format!("c{}", f.extension()));
+            let p = Arc::new(Progress::new(Policy::Ask));
+            spawn(vec![big.clone()], dest.clone(), opts(f, None), p.clone());
+            let wait = |what: &str, done: &dyn Fn() -> bool| {
+                let t = std::time::Instant::now();
+                while !done() {
+                    assert!(t.elapsed().as_secs() < 20, "{f:?}: {what}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            wait("never started", &|| p.bytes_done.load(Relaxed) > 0);
+            p.cancel.store(true, Relaxed);
+            wait("cancel is ignored", &|| p.finished.load(Relaxed));
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "{f:?}: only `big`");
+        }
         let _ = fs::remove_dir_all(&d);
     }
 

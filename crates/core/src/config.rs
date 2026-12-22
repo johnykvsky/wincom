@@ -424,7 +424,7 @@ impl Theme {
 }
 
 /// Session state (last directories), kept separate from the hand-edited config.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
     pub left: Vec<String>,
@@ -439,7 +439,7 @@ pub struct State {
 }
 
 /// Per-panel view settings, remembered in state.json.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelView {
     /// visibility of Ext, Size, Date, Attr (Name is always shown)

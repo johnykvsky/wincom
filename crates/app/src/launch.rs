@@ -150,7 +150,7 @@ pub(super) fn find_terminal() -> Option<String> {
 
 impl App {
     pub(super) fn run_tool(&mut self, tool: &str, path: &Path) -> std::io::Result<()> {
-        let mut parts: Vec<String> = tool.split_whitespace().map(String::from).collect();
+        let mut parts = wincom_core::openwith::split_args(tool);
         if parts.is_empty() {
             return Err(std::io::Error::other("no command configured"));
         }

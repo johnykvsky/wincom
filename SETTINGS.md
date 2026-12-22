@@ -6,7 +6,7 @@ wincom keeps its settings in `~/.config/wincom/` on Linux (`$XDG_CONFIG_HOME/win
 |---|---|
 | `config.json` | Your settings: every option below. Edit it by hand. |
 | `themes/*.json` | Colors and fonts. `dark.json` and `light.json` are written on first run. |
-| `state.json` | Open tabs, last folders, columns, sorting and splitter position. wincom manages it and saves it on exit, so don't edit it. |
+| `state.json` | Open tabs, last folders, columns, sorting and splitter position. wincom manages it and saves it while running and on exit, so don't edit it. |
 
 ## Editing and applying
 
@@ -65,8 +65,8 @@ Default `buttons`: `F3 View` (`view`), `F4 Edit` (`edit`), `F5 Copy` (`copy`), `
 
 How `viewer` and `editor` are run:
 
-- The string is split on spaces into a program and its arguments. It is not run through a shell, so quotes, pipes and `~` don't
-  work, and paths containing spaces can't be used.
+- The string is split on spaces into a program and its arguments. Put a path or argument that contains spaces in quotes: `'...'`,
+  or `\"...\"` in JSON. It is not run through a shell, so pipes and `~` don't work.
 - `{file}` in an argument is replaced by the file's path. Without `{file}`, the path is added as the last argument.
 - The program is looked up in the `PATH` that wincom was started with. A program in `~/.local/bin` may not be found when wincom is
   started from a desktop launcher, autostart or the tray, so give the full path if in doubt.
@@ -74,7 +74,7 @@ How `viewer` and `editor` are run:
 
 ```json
 "editor": "/home/me/.local/bin/subnotepad",
-"viewer": "less-gui --line-numbers {file}"
+"viewer": "'/opt/My Viewer/viewer' --line-numbers {file}"
 ```
 
 Terminal autodetection tries, in order: `kitty`, `alacritty`, `konsole`, `gnome-terminal`, `xfce4-terminal`, `foot`, `wezterm`,

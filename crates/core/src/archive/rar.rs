@@ -196,18 +196,6 @@ pub(super) fn index(path: &Path, pw: Option<&str>) -> io::Result<Index> {
     Ok(b.finish())
 }
 
-/// The path of a node inside the archive, by real names.
-fn raw_path(ix: &Index, mut n: usize) -> Vec<u8> {
-    let mut parts = vec![];
-    while n != super::index::ROOT {
-        let node = ix.node(n);
-        parts.push(node.raw().to_vec());
-        n = node.parent;
-    }
-    parts.reverse();
-    parts.join(&b'/')
-}
-
 pub(super) fn stream(a: &super::Archive, pw: Option<&str>, sink: &mut dyn Sink) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let ix = &a.index;
@@ -215,7 +203,7 @@ pub(super) fn stream(a: &super::Archive, pw: Option<&str>, sink: &mut dyn Sink) 
     let mut wanted: Vec<(usize, usize, Vec<u8>)> = (0..ix.len())
         .filter_map(|n| Some((ix.node(n).entry?, n)))
         .filter(|&(e, _)| sink.wants(e))
-        .map(|(e, n)| (e, n, raw_path(ix, n)))
+        .map(|(e, n)| (e, n, ix.raw_path(n)))
         .collect();
     wanted.sort_by_key(|w| w.0);
     if wanted.is_empty() {

@@ -123,7 +123,7 @@ pub struct Layout {
 
 impl Doc {
     pub fn open(path: &Path) -> io::Result<Doc> {
-        let file = File::open(path)?;
+        let file = crate::fsx::open_regular(path)?;
         let size = file.metadata()?.len();
         let mut d = Doc {
             file,

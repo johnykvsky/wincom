@@ -9,7 +9,14 @@ pub(super) struct CtxMenu {
     /// "Open with" list, loaded when the user expands it
     pub(super) apps: Option<Vec<wincom_core::openwith::App>>,
     pub(super) fresh: bool,
+    /// the list being put together on a worker thread: all applications, and the ones for this file
+    pub(super) apps_job: Option<std::sync::mpsc::Receiver<AppLists>>,
 }
+
+type AppLists = (
+    Vec<wincom_core::openwith::App>,
+    Vec<wincom_core::openwith::App>,
+);
 
 impl App {
     pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) -> Option<Action> {
@@ -189,6 +196,7 @@ impl App {
                 is_dir,
                 apps: None,
                 fresh: true,
+                apps_job: None,
             });
     }
 
@@ -202,6 +210,21 @@ impl App {
         let mut copy_path = false;
         let km = self.keymap.by_action.clone();
         let mut expand_apps = false;
+        if let Some(rx) = &m.apps_job {
+            use std::sync::mpsc::TryRecvError;
+            match rx.try_recv() {
+                Ok((all, apps)) => {
+                    self.desktop_apps = Some(all);
+                    m.apps = Some(apps);
+                    m.apps_job = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    m.apps = Some(vec![]);
+                    m.apps_job = None;
+                }
+            }
+        }
         let area = egui::Area::new(egui::Id::NULL.with("ctx_menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(m.pos)
@@ -220,7 +243,7 @@ impl App {
                     };
                     item(ui, "Open", Action::Open);
                     if !m.is_dir {
-                        let label = if m.apps.is_some() {
+                        let label = if m.apps.is_some() || m.apps_job.is_some() {
                             "Open with  ▾"
                         } else {
                             "Open with  ▸"
@@ -232,11 +255,15 @@ impl App {
                             )
                             .clicked()
                         {
-                            if m.apps.is_some() {
+                            if m.apps.is_some() || m.apps_job.is_some() {
                                 m.apps = None;
+                                m.apps_job = None;
                             } else {
                                 expand_apps = true;
                             }
+                        }
+                        if m.apps_job.is_some() {
+                            ui.indent("apps", |ui| ui.weak("(looking for applications...)"));
                         }
                         if let Some(apps) = &m.apps {
                             ui.indent("apps", |ui| {
@@ -278,17 +305,21 @@ impl App {
                 });
             });
         if expand_apps {
-            let all = self
-                .desktop_apps
-                .get_or_insert_with(wincom_core::openwith::all_apps);
-            let mime = wincom_core::openwith::mime_of(&m.path);
-            let def = mime
-                .as_deref()
-                .and_then(wincom_core::openwith::default_app_id);
-            m.apps = Some(
-                mime.map(|mm| wincom_core::openwith::apps_for(all, &mm, def.as_deref()))
-                    .unwrap_or_default(),
-            );
+            use wincom_core::openwith as ow;
+            // reads every .desktop file and runs `xdg-mime` twice: not on the UI thread
+            let (known, path, c) = (self.desktop_apps.clone(), m.path.clone(), ctx.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let all = known.unwrap_or_else(ow::all_apps);
+                let mime = ow::mime_of(&path);
+                let def = mime.as_deref().and_then(ow::default_app_id);
+                let apps = mime
+                    .map(|mm| ow::apps_for(&all, &mm, def.as_deref()))
+                    .unwrap_or_default();
+                let _ = tx.send((all, apps));
+                c.request_repaint();
+            });
+            m.apps_job = Some(rx);
         }
         // click outside the menu closes it (the first frame is skipped: it still holds the opening click)
         let outside = ctx.input(|i| i.pointer.any_pressed())

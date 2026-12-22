@@ -62,7 +62,7 @@ pub fn looks_like_archive(name: &str) -> bool {
 /// the file the user acts on, never for a whole listing.
 pub fn detect(path: &Path) -> Option<Format> {
     let mut head = [0u8; 512];
-    let n = read_up_to(&mut File::open(path).ok()?, &mut head).ok()?;
+    let n = read_up_to(&mut crate::fsx::open_regular(path).ok()?, &mut head).ok()?;
     let head = &head[..n];
     if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") {
         return Some(Format::Zip);
@@ -88,7 +88,7 @@ pub fn detect(path: &Path) -> Option<Format> {
     // a compressed single file (`notes.txt.gz`) is not an archive: look at what it decompresses to
     let mut block = [0u8; 512];
     let n = read_up_to(
-        &mut *decoder(codec, File::open(path).ok()?).ok()?,
+        &mut *decoder(codec, crate::fsx::open_regular(path).ok()?).ok()?,
         &mut block,
     )
     .ok()?;

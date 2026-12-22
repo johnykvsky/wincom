@@ -51,7 +51,7 @@ fn run<D: sha2::Digest>(
     cancel: &AtomicBool,
     done: &AtomicU64,
 ) -> std::io::Result<Option<String>> {
-    let mut f = std::fs::File::open(path)?;
+    let mut f = crate::fsx::open_regular(path)?;
     let mut h = D::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {

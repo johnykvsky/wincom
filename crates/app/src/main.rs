@@ -72,14 +72,23 @@ struct App {
     conflict_all: bool,
     conflict_name: String,
     tray: Option<tray::Tray>,
-    watcher: Option<wincom_core::watch::Watcher>,
+    /// locked by a worker thread while it changes which folders are watched (slow on a network drive)
+    watcher: Option<Arc<std::sync::Mutex<wincom_core::watch::Watcher>>>,
+    watch_job: Option<std::sync::mpsc::Receiver<()>>,
+    /// the folders last asked to be watched, and when
+    watch_asked: Option<(Vec<PathBuf>, Instant)>,
     /// files inside archives being copied out to be viewed / edited / opened, and the copies made so far
     arc_open: archive_ui::Opens,
     /// format and level of the last "Create archive" (this run)
     pack_last: (wincom_core::archive::pack::PackFormat, u32),
     ipc_rx: Option<std::sync::mpsc::Receiver<ipc::Msg>>,
     /// cached status-bar text: (path, mtime, size, text)
-    info: Option<(PathBuf, Option<std::time::SystemTime>, u64, String)>,
+    info: Option<(InfoKey, String)>,
+    /// that text being put together on a worker thread
+    info_job: Option<(InfoKey, std::sync::mpsc::Receiver<String>)>,
+    /// the session as last written to disk, and when that was last looked at
+    saved: (State, Instant),
+    save_job: Option<std::thread::JoinHandle<()>>,
     /// left panel's share of the width
     split: f32,
     ctx_menu: Option<CtxMenu>,
@@ -90,6 +99,64 @@ struct App {
     window_hidden: bool,
     /// start minimized to the tray: hide on the first frame (eframe shows the window after it)
     start_hidden: bool,
+}
+
+/// What the status-bar text depends on: path, mtime, size.
+type InfoKey = (PathBuf, Option<std::time::SystemTime>, u64);
+
+/// How long the UI waits for the disk when it needs an answer to go on. A network drive that stopped answering
+/// would block for minutes; past this the place is taken for a folder, and its listing loads in the background.
+const DISK_WAIT: Duration = Duration::from_millis(500);
+
+/// How often the session (tabs, panels) is saved if it changed, so that a crash or logout does not lose it.
+const SAVE_EVERY: Duration = Duration::from_secs(3);
+
+/// What a path given by the user turned out to be.
+enum Found {
+    Place(Location),
+    /// a file: its folder and its name
+    File(PathBuf, Option<String>),
+    Missing,
+}
+
+fn find(p: &Path) -> Found {
+    let q = p.to_path_buf();
+    wincom_core::fsx::within(DISK_WAIT, move || {
+        let p = std::fs::canonicalize(&q).unwrap_or(q);
+        if p.is_dir() {
+            Found::Place(p.into())
+        } else if p.exists() {
+            Found::File(
+                p.parent().map(Path::to_path_buf).unwrap_or_default(),
+                p.file_name().map(|n| n.to_string_lossy().into_owned()),
+            )
+        } else {
+            // a folder inside an archive: /data/backup.zip/docs
+            Location::from_path(&p).map_or(Found::Missing, Found::Place)
+        }
+    })
+    .unwrap_or_else(|| Found::Place(p.to_path_buf().into()))
+}
+
+/// [`restore`] for all saved tabs at once.
+fn restore_all(paths: &[String]) -> Vec<Location> {
+    let jobs: Vec<_> = paths
+        .iter()
+        .map(|p| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let p = PathBuf::from(p);
+            let q = p.clone();
+            std::thread::spawn(move || tx.send(restore(&q)));
+            (p, rx)
+        })
+        .collect();
+    let deadline = Instant::now() + DISK_WAIT;
+    jobs.into_iter()
+        .filter_map(|(p, rx)| {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| Some(p.into()))
+        })
+        .collect()
 }
 
 /// How long a quit waits for cancelled operations to stop (e.g. a slow drive finishing a write) before
@@ -127,6 +194,38 @@ fn expand_exact(s: &str, base: &Path) -> PathBuf {
     }
 }
 
+/// Status-bar text of a file or folder on disk: name, type, permissions, owner, size and date.
+fn file_info(e: &wincom_core::entry::Entry, path: &Path) -> String {
+    let kind = wincom_core::filetype::describe(path);
+    let mut parts = vec![
+        e.name.clone(),
+        kind,
+        format!("{} ({:04o})", e.attr_string(), e.mode & 0o7777),
+    ];
+    if let Ok(pr) = wincom_core::props::stat(path) {
+        parts.push(format!("{}:{}", pr.owner, pr.group));
+        if !e.is_dir {
+            parts.push(if e.size < 1024 {
+                format!("{} bytes", e.size)
+            } else {
+                format!(
+                    "{} ({} bytes)",
+                    wincom_core::entry::format_size(e.size),
+                    wincom_core::entry::format_size_full(e.size)
+                )
+            });
+        }
+        if let Some(mt) = pr.mtime {
+            parts.push(
+                chrono::DateTime::<chrono::Local>::from(mt)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string(),
+            );
+        }
+    }
+    parts.join("   |   ")
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, reqs: Vec<cli::Req>, hidden: bool) -> App {
         // temporary copies left by a wincom that did not exit normally
@@ -144,10 +243,8 @@ impl App {
                 key: view.sort,
                 reverse: view.reverse,
             };
-            let mut tabs: Vec<Tab> = paths
-                .iter()
-                .map(PathBuf::from)
-                .filter_map(|p| restore(&p))
+            let mut tabs: Vec<Tab> = restore_all(paths)
+                .into_iter()
                 .map(|l| Tab::new(l, cfg.show_hidden, sort))
                 .collect();
             if tabs.is_empty() {
@@ -203,7 +300,12 @@ impl App {
             desktop_apps: None,
             ipc_rx: None,
             info: None,
+            info_job: None,
+            saved: (st.clone(), Instant::now()),
+            save_job: None,
             watcher: None,
+            watch_job: None,
+            watch_asked: None,
             arc_open: Default::default(),
             pack_last: (wincom_core::archive::pack::PackFormat::Zip, 6),
             last_watch_reload: Instant::now(),
@@ -214,7 +316,8 @@ impl App {
         };
         {
             let c = cc.egui_ctx.clone();
-            app.watcher = wincom_core::watch::Watcher::new(move || c.request_repaint());
+            app.watcher = wincom_core::watch::Watcher::new(move || c.request_repaint())
+                .map(|w| Arc::new(std::sync::Mutex::new(w)));
         }
         if app.cfg.tray {
             app.tray = tray::start(cc.egui_ctx.clone());
@@ -240,7 +343,7 @@ impl App {
         app
     }
 
-    fn save_state(&self) {
+    fn state(&self) -> State {
         let paths = |p: &Panel| p.tabs.iter().map(|t| t.loc.display()).collect::<Vec<_>>();
         State {
             left: paths(&self.panels[0]),
@@ -251,7 +354,29 @@ impl App {
             views: [self.panels[0].view.clone(), self.panels[1].view.clone()],
             split: self.split,
         }
-        .save();
+    }
+
+    fn save_state(&mut self) {
+        // an older save still running must not finish after this one
+        if let Some(j) = self.save_job.take() {
+            let _ = j.join();
+        }
+        self.state().save();
+    }
+
+    /// Saves the session now and then while it changes (on a worker thread: flushing a busy disk takes long).
+    fn autosave(&mut self) {
+        if self.saved.1.elapsed() < SAVE_EVERY
+            || self.save_job.as_ref().is_some_and(|j| !j.is_finished())
+        {
+            return;
+        }
+        self.saved.1 = Instant::now();
+        let st = self.state();
+        if st != self.saved.0 {
+            self.saved.0 = st.clone();
+            self.save_job = Some(std::thread::spawn(move || st.save()));
+        }
     }
 
     fn tab(&mut self) -> &mut Tab {
@@ -339,14 +464,15 @@ impl App {
 
     /// Opens the folder `path` in the active tab (nothing happens if it is not a folder).
     fn go(&mut self, path: PathBuf, select: Option<String>) {
-        if path.is_dir() {
+        let p = path.clone();
+        if wincom_core::fsx::within(DISK_WAIT, move || p.is_dir()).unwrap_or(true) {
             self.go_to(path.into(), select);
         }
     }
 
     /// Opens `loc` in the active tab, with the cursor on `select`.
     fn go_to(&mut self, loc: Location, select: Option<String>) {
-        if !loc.exists() {
+        if !panel::exists(&loc) {
             return;
         }
         self.quick = None;
@@ -360,40 +486,26 @@ impl App {
             return;
         }
         let p = expand(text, &self.host_dir());
-        let p = std::fs::canonicalize(&p).unwrap_or(p);
-        if p.is_dir() {
-            self.go(p, None);
-        } else if p.exists() {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
-            if let Some(parent) = p.parent() {
-                self.go(parent.to_path_buf(), name);
-            }
-        } else if let Some(l) = Location::from_path(&p) {
-            self.go_to(l, None); // a folder inside an archive: /data/backup.zip/docs
-        } else {
-            self.msg(
+        match find(&p) {
+            Found::Place(l) => self.go_to(l, None),
+            Found::File(dir, name) => self.go(dir, name),
+            Found::Missing => self.msg(
                 "Error",
                 format!("{}: no such file or directory", p.display()),
-            );
+            ),
         }
     }
 
     fn open_req(&mut self, r: &cli::Req) {
-        let p = std::fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone());
-        let (dir, select): (Location, _) = if p.is_dir() {
-            (p.into(), None)
-        } else if p.exists() {
-            (
-                p.parent().map(Path::to_path_buf).unwrap_or_default().into(),
-                p.file_name().map(|n| n.to_string_lossy().into_owned()),
-            )
-        } else if let Some(l) = Location::from_path(&p) {
-            (l, None) // a folder inside an archive: wincom /data/backup.zip/docs
-        } else {
-            return self.msg(
-                "Error",
-                format!("{}: no such file or directory", r.path.display()),
-            );
+        let (dir, select): (Location, _) = match find(&r.path) {
+            Found::Place(l) => (l, None),
+            Found::File(dir, name) => (dir.into(), name),
+            Found::Missing => {
+                return self.msg(
+                    "Error",
+                    format!("{}: no such file or directory", r.path.display()),
+                )
+            }
         };
         let idx = match r.target {
             cli::Target::Active => self.active,
@@ -467,8 +579,23 @@ impl App {
             }
             return parts.join("   |   ");
         };
-        if let Some((p, m, s, text)) = &self.info {
-            if *p == path && *m == e.mtime && *s == e.size {
+        let key: InfoKey = (path, e.mtime, e.size);
+        if let Some((_, rx)) = &self.info_job {
+            use std::sync::mpsc::TryRecvError;
+            match rx.try_recv() {
+                Ok(text) => {
+                    let (k, _) = self.info_job.take().unwrap();
+                    self.info = Some((k, text));
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    let (k, _) = self.info_job.take().unwrap();
+                    self.info = Some((k, e.name.clone()));
+                }
+            }
+        }
+        if let Some((k, text)) = &self.info {
+            if *k == key {
                 return text.clone();
             }
         }
@@ -478,36 +605,27 @@ impl App {
                 e.name
             );
         }
-        let kind = wincom_core::filetype::describe(&path);
-        let mut parts = vec![
-            e.name.clone(),
-            kind,
-            format!("{} ({:04o})", e.attr_string(), e.mode & 0o7777),
-        ];
-        if let Ok(pr) = wincom_core::props::stat(&path) {
-            parts.push(format!("{}:{}", pr.owner, pr.group));
-            if !e.is_dir {
-                parts.push(if e.size < 1024 {
-                    format!("{} bytes", e.size)
-                } else {
-                    format!(
-                        "{} ({} bytes)",
-                        wincom_core::entry::format_size(e.size),
-                        wincom_core::entry::format_size_full(e.size)
-                    )
-                });
+        // reads the file's start: on a worker thread, as a network drive may take long or never answer
+        let brief = format!("{}   |   {}", e.name, e.attr_string());
+        let same_folder = |k: &InfoKey| k.0.parent() == key.0.parent();
+        if self.info_job.as_ref().is_some_and(|(k, _)| same_folder(k)) {
+            return brief; // one at a time per folder
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = key.0.clone();
+        std::thread::spawn(move || tx.send(file_info(&e, &path)));
+        // nearly always there at once: no flicker
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(text) => {
+                self.info_job = None;
+                self.info = Some((key, text.clone()));
+                text
             }
-            if let Some(mt) = pr.mtime {
-                parts.push(
-                    chrono::DateTime::<chrono::Local>::from(mt)
-                        .format("%Y-%m-%d %H:%M:%S")
-                        .to_string(),
-                );
+            Err(_) => {
+                self.info_job = Some((key, rx));
+                brief
             }
         }
-        let text = parts.join("   |   ");
-        self.info = Some((path, e.mtime, e.size, text.clone()));
-        text
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
@@ -678,17 +796,15 @@ impl App {
         if drives != self.drives {
             self.drives = drives;
         }
-        let h = self.hidden();
-        let inotify = self.watcher.is_some();
+        // while the watcher is stuck on a dead network drive, it reports nothing for the other panel either
+        let inotify = self.watcher.is_some() && self.watch_job.is_none();
         for p in &mut self.panels {
             let t = p.tab();
             // without inotify, and for places it cannot watch (not a folder on disk), compare mtimes
             if inotify && t.loc.fs_dir().is_some() {
                 continue;
             }
-            if t.loc.mtime() != t.mtime && t.loading.is_none() {
-                t.reload(h, None);
-            }
+            t.check_changed();
         }
     }
 
@@ -698,9 +814,20 @@ impl App {
         for p in &mut self.panels {
             for t in &mut p.tabs {
                 t.poll_load(h);
+                t.poll_check(h);
             }
         }
-        let Some(w) = self.watcher.as_mut() else {
+        if let Some(rx) = &self.watch_job {
+            if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                return;
+            }
+            self.watch_job = None;
+            // a tab that was not watched meanwhile (tab switch) may be stale
+            for p in &mut self.panels {
+                p.tab().check_changed();
+            }
+        }
+        let Some(watcher) = self.watcher.clone() else {
             return;
         };
         let paths: Vec<PathBuf> = self
@@ -708,15 +835,26 @@ impl App {
             .iter()
             .filter_map(|p| p.tabs[p.active].loc.fs_dir().map(Path::to_path_buf))
             .collect();
-        if w.watched() != paths.iter().cloned().collect() {
-            w.set_paths(&paths);
-            // a tab that was not watched meanwhile (tab switch) may be stale
-            for p in &mut self.panels {
-                let t = p.tab();
-                if t.loc.mtime() != t.mtime && t.loading.is_none() {
-                    t.reload(h, None);
-                }
-            }
+        let w = watcher.lock().unwrap_or_else(|e| e.into_inner());
+        // a folder that cannot be watched (it is gone) is tried again every second
+        let asked =
+            |(p, t): &(Vec<PathBuf>, Instant)| *p == paths && t.elapsed() < Duration::from_secs(1);
+        if w.watched() != paths.iter().cloned().collect()
+            && !self.watch_asked.as_ref().is_some_and(asked)
+        {
+            drop(w);
+            self.watch_asked = Some((paths.clone(), Instant::now()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let c = ctx.clone();
+            std::thread::spawn(move || {
+                let mut w = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                w.set_paths(&paths);
+                drop(w);
+                let _ = tx.send(());
+                c.request_repaint();
+            });
+            self.watch_job = Some(rx);
+            return;
         }
         if !w.has_dirty() {
             return;
@@ -728,6 +866,7 @@ impl App {
         }
         self.last_watch_reload = Instant::now();
         let dirty = w.take_dirty();
+        drop(w);
         for p in &mut self.panels {
             for t in &mut p.tabs {
                 if t.loc.fs_dir().is_some_and(|d| dirty.contains(d)) {
@@ -739,55 +878,37 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        if self.theme_dirty {
-            theme::apply(&ctx, &self.theme);
-            self.theme_dirty = false;
-        }
-        // All keyboard handling is ours. egui's own focus navigation (Tab/arrows) would otherwise focus hidden
-        // widgets (menu buttons, column headers) and make Enter "click" them.
-        let conflict_open = self.queue.jobs.iter().any(|j| j.waiting_for_user());
-        let editing = conflict_open
-            || self.path_edit.is_some()
-            || self.checksum.is_some()
-            || self.props.is_some()
-            || self.search.is_some()
-            || self.rename.is_some();
-        if self.modal.is_none() && !editing {
-            ctx.memory_mut(|m| m.stop_text_input());
-        }
+    /// Everything that goes on without the user looking: runs before each `ui`, and alone (without `ui`) while the
+    /// window is hidden or minimised. The tray icon, later launches and the queue must work then too.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_queue();
         self.poll_archive_opens();
         self.poll_listing_passwords();
         if !self.queue.active() {
             self.quit_warned = false; // the next quit with new operations running asks again
         }
-        self.poll_stopping(&ctx);
+        self.poll_stopping(ctx);
         self.poll_chmod();
-        if self.modal.is_none() && !editing {
-            self.handle_input(&ctx);
-        }
-        self.poll_fs(&ctx);
+        self.poll_fs(ctx);
         if self.start_hidden {
             self.start_hidden = false;
-            self.hide_window(&ctx);
+            self.hide_window(ctx);
         }
-        self.poll_ipc(&ctx);
+        self.poll_ipc(ctx);
         if self.modal.is_none() {
             self.poll_changes();
         }
         // system tray: commands from the icon, and the close button minimizes to the tray
         while let Some(c) = self.tray.as_ref().and_then(|t| t.rx.try_recv().ok()) {
             match c {
-                tray::Cmd::Quit => self.quit(&ctx),
-                tray::Cmd::Show => self.show_window(&ctx),
+                tray::Cmd::Quit => self.quit(ctx),
+                tray::Cmd::Show => self.show_window(ctx),
                 tray::Cmd::Toggle => {
                     let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
                     if self.window_hidden || !focused {
-                        self.show_window(&ctx)
+                        self.show_window(ctx)
                     } else {
-                        self.hide_window(&ctx)
+                        self.hide_window(ctx)
                     }
                 }
             }
@@ -795,11 +916,11 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             if self.tray_online() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.hide_window(&ctx);
+                self.hide_window(ctx);
             } else if self.queue.active() || self.stopping.is_some() {
                 // without a tray the close button quits: same rules as F10, never cut a copy off mid-file
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.quit(&ctx);
+                self.quit(ctx);
             }
         }
         let loading = self
@@ -818,6 +939,30 @@ impl eframe::App for App {
         } else {
             1000
         }));
+        self.autosave();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.theme_dirty {
+            theme::apply(&ctx, &self.theme);
+            self.theme_dirty = false;
+        }
+        // All keyboard handling is ours. egui's own focus navigation (Tab/arrows) would otherwise focus hidden
+        // widgets (menu buttons, column headers) and make Enter "click" them.
+        let conflict_open = self.queue.jobs.iter().any(|j| j.waiting_for_user());
+        let editing = conflict_open
+            || self.path_edit.is_some()
+            || self.checksum.is_some()
+            || self.props.is_some()
+            || self.search.is_some()
+            || self.rename.is_some();
+        if self.modal.is_none() && !editing {
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
+        if self.modal.is_none() && !editing {
+            self.handle_input(&ctx);
+        }
 
         let mut menu_pick = None;
         egui::Panel::top("menu").show(ui, |ui| {
@@ -863,6 +1008,9 @@ impl eframe::App for App {
 
         if self.cfg.status_bar {
             let text = self.status_text();
+            if self.info_job.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
             egui::Panel::bottom("info").show(ui, |ui| {
                 ui.add(
                     egui::Label::new(egui::RichText::new(text).color(self.pal.header_text))
@@ -1010,7 +1158,7 @@ fn macos_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
 
 fn main() -> eframe::Result {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let (reqs, hidden) = match cli::parse(std::env::args().skip(1), &cwd) {
+    let (reqs, hidden) = match cli::parse(std::env::args_os().skip(1), &cwd) {
         cli::Parsed::Version => {
             println!("wincom {}", env!("CARGO_PKG_VERSION"));
             return Ok(());

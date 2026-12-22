@@ -66,13 +66,24 @@ pub fn spawn_file(
         if !super::has_password(&file) && nodes.iter().any(|&n| a.index.any_encrypted(n)) {
             return p.err(format!("{}: {}", file.display(), super::PASSWORD_REQUIRED));
         }
-        run(&a, &nodes, &dest, p);
+        extract(&a, &nodes, &dest, p, true);
     })
 }
 
 /// Extracts `nodes` (entries of one folder of `a`, with everything below them) into the folder `dest`.
 /// Blocks: run it on the operation's worker thread. Problems are reported through `p`.
 pub fn run(a: &Archive, nodes: &[usize], dest: &Path, p: &Progress) {
+    // everything at the top was chosen (a single file was chosen for itself: nothing else is expected)
+    let all = nodes.len() == a.index.children(super::index::ROOT).len()
+        && nodes
+            .iter()
+            .all(|&n| a.index.node(n).parent == super::index::ROOT)
+        && !matches!(nodes, [one] if !a.index.node(*one).is_dir());
+    extract(a, nodes, dest, p, all)
+}
+
+/// [`run`]; `whole` = the user wants everything in the archive, so whatever is left out is reported.
+fn extract(a: &Archive, nodes: &[usize], dest: &Path, p: &Progress, whole: bool) {
     let ix = &a.index;
     p.items_total.store(nodes.len() as u64, Relaxed);
     // the index must still describe the file: entries are found again by their position in it
@@ -81,6 +92,17 @@ pub fn run(a: &Archive, nodes: &[usize], dest: &Path, p: &Progress) {
             "{}: the archive changed since it was opened; open it again",
             a.path.display()
         ));
+    }
+    // entries the index left out would otherwise be missing without a word
+    let dirs: Vec<Vec<u8>> = nodes
+        .iter()
+        .filter(|&&n| ix.node(n).is_dir())
+        .map(|&n| ix.raw_path(n))
+        .collect();
+    for r in &ix.rejected {
+        if whole || dirs.iter().any(|d| r.is_inside(d)) {
+            p.err(format!("{r} - not extracted"));
+        }
     }
     // a folder that does not exist yet is created ("extract to backup/")
     if !dest.exists() {
@@ -167,7 +189,8 @@ fn file_name(raw: &[u8]) -> Result<&OsStr, &'static str> {
 }
 
 /// Does a symlink at `link` (inside `root`) with this target stay inside `root`? Decided on the names alone:
-/// nothing is followed on disk.
+/// nothing is followed on disk. A `..` after a name is refused: that name may itself be a link (`l -> .`), and
+/// then `l/..` is not where it seems to be but above `root`.
 fn link_stays_inside(root: &Path, link: &Path, target: &[u8]) -> bool {
     let target = Path::new(OsStr::from_bytes(target));
     if target.is_absolute() {
@@ -176,11 +199,13 @@ fn link_stays_inside(root: &Path, link: &Path, target: &[u8]) -> bool {
     let Ok(rel) = link.parent().unwrap_or(root).strip_prefix(root) else {
         return false;
     };
+    let mut named = false;
     let mut depth = rel.components().count() as isize;
     for c in target.components() {
         match c {
+            Component::ParentDir if named => return false,
             Component::ParentDir => depth -= 1,
-            Component::Normal(_) => depth += 1,
+            Component::Normal(_) => named = true,
             Component::CurDir => {}
             _ => return false,
         }
@@ -332,7 +357,7 @@ impl Extractor<'_> {
                     Err(e) => Err(e),
                     Ok(t) if t.is_empty() || t.contains(&0) => Err("invalid link target".into()),
                     Ok(t) if !link_stays_inside(&self.root, &dst, &t) => Err(format!(
-                        "symbolic link to \"{}\" points outside the target folder - not extracted",
+                        "symbolic link to \"{}\" could lead outside the target folder - not extracted",
                         String::from_utf8_lossy(&t)
                     )),
                     Ok(t) => std::os::unix::fs::symlink(OsStr::from_bytes(&t), &part)
@@ -614,11 +639,102 @@ mod tests {
         let p = Progress::new(Policy::Ask);
         run(&a, &all(&a), &out, &p);
         let errs = errors(&p);
-        assert_eq!(errs.len(), 2, "two links point outside: {errs:?}");
+        assert_eq!(
+            errs.len(),
+            4,
+            "two unsafe paths, two links that point outside: {errs:?}"
+        );
         assert!(!d.join("escaped.txt").exists() && !out.join("../escaped.txt").exists());
         assert_eq!(names(&out.join("ok")), ["file.txt", "hard", "in"]);
         assert_eq!(fs::read(out.join("ok/in")).unwrap(), b"fine");
         assert_eq!(fs::read(out.join("ok/hard")).unwrap(), b"fine");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn links_cannot_leave_the_target_through_other_links() {
+        let root = Path::new("/t");
+        let ok = |link: &str, to: &str| link_stays_inside(root, &root.join(link), to.as_bytes());
+        assert!(ok("a/b/l", "../../x/y") && ok("l", ".") && ok("a/l", ".."));
+        assert!(!ok("a/l", "../..") && !ok("l", "/etc"));
+        // with `l1 -> .` this is the folder two levels above the target
+        assert!(!ok("l2", "l1/l1/../.."));
+    }
+
+    #[test]
+    fn a_time_before_1970_and_an_absurd_one() {
+        let d = tmp("x_time");
+        let t = d.join("t.tar");
+        let mut b = ::tar::Builder::new(fs::File::create(&t).unwrap());
+        for (name, secs) in [("old", -86_400i64), ("absurd", i64::MAX)] {
+            let mut h = ::tar::Header::new_gnu();
+            h.set_size(2);
+            h.set_mode(0o644);
+            h.set_mtime(secs as u64);
+            if secs < 0 {
+                h.as_old_mut().mtime[..4].fill(0xff); // GNU tar sign-extends to the whole field
+            }
+            b.append_data(&mut h, name, &b"hi"[..]).unwrap();
+        }
+        b.into_inner().unwrap();
+        let a = Archive::open(&t).unwrap();
+        let time = |n: &str| a.index.node(a.index.lookup(n).unwrap()).mtime;
+        let old = std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(86_400);
+        assert_eq!(time("old"), Some(old));
+        assert_eq!(time("absurd"), None);
+        let p = Progress::new(Policy::Ask);
+        run(&a, &all(&a), &d.join("out"), &p);
+        assert!(errors(&p).is_empty(), "{:?}", errors(&p));
+        assert_eq!(fs::read(d.join("out/old")).unwrap(), b"hi");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Made by GNU tar itself (skipped where `tar` is another one, as on macOS).
+    #[test]
+    fn sparse_files_are_extracted_or_reported() {
+        let d = tmp("x_sparse");
+        let img = d.join("disk.img");
+        let mut data = vec![0u8; 3 << 20];
+        data[1 << 20..(1 << 20) + 4].copy_from_slice(b"data");
+        {
+            use std::os::unix::fs::FileExt;
+            let f = fs::File::create(&img).unwrap();
+            f.set_len(data.len() as u64).unwrap();
+            f.write_all_at(b"data", 1 << 20).unwrap();
+        }
+        for (format, works) in [("gnu", true), ("posix", false)] {
+            let t = d.join(format!("{format}.tar"));
+            let made = std::process::Command::new("tar")
+                .arg(format!("--format={format}"))
+                .arg("-S")
+                .arg("-cf")
+                .arg(&t)
+                .arg("-C")
+                .arg(&d)
+                .arg("disk.img")
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !made || fs::metadata(&t).unwrap().len() > 1 << 20 {
+                continue; // no GNU tar, or a filesystem without holes
+            }
+            let out = d.join(format);
+            let p = std::sync::Arc::new(Progress::new(Policy::Ask));
+            spawn_file(t, out.clone(), p.clone());
+            while !p.finished.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let errs = errors(&p);
+            if works {
+                assert!(errs.is_empty(), "{errs:?}");
+                assert!(fs::read(out.join("disk.img")).unwrap() == data);
+            } else {
+                assert!(
+                    errs.len() == 1 && errs[0].starts_with("disk.img"),
+                    "{errs:?}"
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&d);
     }
 
