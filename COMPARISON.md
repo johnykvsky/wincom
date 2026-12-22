@@ -55,7 +55,7 @@ These exist in Double Commander, Total Commander or both and are missing from wi
 - Windows and macOS support.
 - Translations.
 - Hotlist editor in the GUI. Folder history is only back / forward (Alt+Left / Alt+Right), with no list to pick from.
-- Copying files through the clipboard (only *Copy path*) and drag and drop with other applications.
+- Copying files through the clipboard to or from other applications (`Ctrl+C` / `Ctrl+V` work within wincom) and drag and drop with other applications.
 - Verify-after-copy.
 
 ### Not built yet (still on the wish-list)

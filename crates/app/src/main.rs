@@ -67,6 +67,9 @@ struct App {
     rename: Option<multiren::RenameWin>,
     pending_chmod: Option<Arc<std::sync::Mutex<Option<Vec<String>>>>>,
     last_mask: String,
+    /// files and folders remembered by Ctrl+C, for Ctrl+V
+    clip: Vec<PathBuf>,
+    egui_ctx: egui::Context,
     // conflict dialog state
     conflict_key: Option<PathBuf>,
     conflict_all: bool,
@@ -294,6 +297,8 @@ impl App {
             rename: None,
             pending_chmod: None,
             last_mask: "*".into(),
+            clip: vec![],
+            egui_ctx: cc.egui_ctx.clone(),
             conflict_key: None,
             conflict_all: false,
             conflict_name: String::new(),

@@ -418,3 +418,25 @@ fn enter_on_no_does_not_delete() {
     };
     assert_eq!([0, 1, 2, 3].map(answer), [Yes, Yes, No, Queue]);
 }
+
+/// Ctrl+C / Ctrl+V arrive from egui as clipboard events and must still go through the key map.
+#[test]
+fn clipboard_events_reach_the_key_map() {
+    let (map, warn) = Keymap::new(&wincom_core::config::default_keys());
+    assert!(warn.is_empty(), "{warn:?}");
+    let action = |ev: Event| {
+        let key = input::clipboard_key(&ev)?;
+        map.by_key
+            .get(&keys::combo(key, &egui::Modifiers::COMMAND))
+            .copied()
+    };
+    assert_eq!(action(Event::Copy), Some(Action::ClipCopy));
+    assert_eq!(action(Event::Paste("x".into())), Some(Action::ClipPaste));
+    assert_eq!(action(Event::Text("c".into())), None);
+}
+
+#[test]
+fn clipboard_text_is_one_path_per_line() {
+    let src = [PathBuf::from("/d/a b"), PathBuf::from("/d/c")];
+    assert_eq!(actions::clip_text(&src), "/d/a b\n/d/c");
+}

@@ -12,6 +12,10 @@ pub enum Action {
     Copy,
     /// copy the file under the cursor to a new name in the same folder (Shift+F5 in Total Commander)
     CopyHere,
+    /// remember the selection for [`Action::ClipPaste`] (Ctrl+C)
+    ClipCopy,
+    /// copy the remembered files into the current folder (Ctrl+V)
+    ClipPaste,
     Move,
     MkDir,
     Delete,
@@ -96,6 +100,8 @@ const NAMES: &[(&str, Action)] = &[
     ("new_file", Action::NewFile),
     ("copy", Action::Copy),
     ("copy_here", Action::CopyHere),
+    ("clip_copy", Action::ClipCopy),
+    ("clip_paste", Action::ClipPaste),
     ("move", Action::Move),
     ("mkdir", Action::MkDir),
     ("delete", Action::Delete),

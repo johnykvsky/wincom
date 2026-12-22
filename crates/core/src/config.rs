@@ -121,6 +121,8 @@ pub fn default_keys() -> BTreeMap<String, String> {
         ("Ctrl+PageDown", "open_archive"),
         ("Ctrl+Backslash", "root"),
         ("Ctrl+Home", "home_dir"),
+        ("Ctrl+C", "clip_copy"),
+        ("Ctrl+V", "clip_paste"),
         ("Ctrl+A", "select_all"),
         ("Ctrl+Shift+A", "unselect_all"),
         ("Ctrl+R", "refresh"),

@@ -1,6 +1,16 @@
 //! Keyboard handling and quick search.
 use super::*;
 
+/// egui reports Ctrl+C / Ctrl+V as clipboard events instead of key presses: the key to look up in the key map.
+pub(super) fn clipboard_key(ev: &Event) -> Option<Key> {
+    match ev {
+        Event::Copy => Some(Key::C),
+        // whatever the system clipboard holds: the files to paste are remembered by wincom itself
+        Event::Paste(_) | Event::PasteImage(_) => Some(Key::V),
+        _ => None,
+    }
+}
+
 impl App {
     pub(super) fn handle_input(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
@@ -13,7 +23,11 @@ impl App {
                     ..
                 } => self.on_key(ctx, key, modifiers),
                 Event::Text(t) => self.on_text(&t),
-                _ => {}
+                ev => {
+                    if let Some(key) = clipboard_key(&ev) {
+                        self.on_key(ctx, key, egui::Modifiers::COMMAND);
+                    }
+                }
             }
         }
     }

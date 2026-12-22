@@ -328,6 +328,29 @@ impl App {
                     first: true,
                 });
             }
+            Action::ClipCopy => {
+                if self.fs_cwd().is_none() {
+                    return;
+                }
+                let src = self.sources();
+                if src.is_empty() {
+                    return;
+                }
+                // the paths also go to the system clipboard as text. This is needed for Ctrl+V too: egui reports
+                // it only when the system clipboard is not empty
+                self.egui_ctx.copy_text(clip_text(&src));
+                self.clip = src;
+            }
+            Action::ClipPaste => {
+                let Some(dest) = self.fs_cwd() else { return };
+                if self.clip.is_empty() {
+                    return self.msg(
+                        "Paste",
+                        "Nothing to paste: copy some files or folders in wincom first.".into(),
+                    );
+                }
+                self.start_op(OpKind::Copy, self.clip.clone(), Some(dest), true);
+            }
             Action::CopyHere => {
                 let Some(e) = self.tab().current().filter(|e| !e.is_parent).cloned() else {
                     return;
@@ -669,6 +692,14 @@ impl App {
             Some(name.to_string_lossy().into_owned()),
         );
     }
+}
+
+/// The text Ctrl+C puts on the system clipboard: one path per line.
+pub(super) fn clip_text(src: &[PathBuf]) -> String {
+    src.iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The confirmation text for deleting `src`: names the item when there is one, counts them otherwise.
