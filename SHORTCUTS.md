@@ -19,7 +19,8 @@ On macOS, `Ctrl+` in the tables below means `Cmd` (`⌘`) — the primary modifi
 | F5 | Copy to the other panel (inside an archive: extract) | `copy` |
 | Shift+F5 | Copy here under a new name | `copy_here` |
 | Ctrl+C | Remember the selection (or the item under the cursor) for pasting; its paths also go to the system clipboard as text | `clip_copy` |
-| Ctrl+V | Paste: copy the remembered files and folders into the current folder | `clip_paste` |
+| Ctrl+X | Cut: like Ctrl+C, but pasting moves the files and folders (once) | `clip_cut` |
+| Ctrl+V | Paste: copy (after Ctrl+X: move) the remembered files and folders into the current folder | `clip_paste` |
 | F6 | Move to the other panel | `move` |
 | F7 | New folder | `mkdir` |
 | F8, Delete | Move to trash | `delete` |

@@ -1,10 +1,11 @@
 //! Keyboard handling and quick search.
 use super::*;
 
-/// egui reports Ctrl+C / Ctrl+V as clipboard events instead of key presses: the key to look up in the key map.
+/// egui reports Ctrl+C / Ctrl+X / Ctrl+V as clipboard events instead of key presses: the key to look up in the key map.
 pub(super) fn clipboard_key(ev: &Event) -> Option<Key> {
     match ev {
         Event::Copy => Some(Key::C),
+        Event::Cut => Some(Key::X),
         // whatever the system clipboard holds: the files to paste are remembered by wincom itself
         Event::Paste(_) | Event::PasteImage(_) => Some(Key::V),
         _ => None,

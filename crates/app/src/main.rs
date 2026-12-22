@@ -67,8 +67,10 @@ struct App {
     rename: Option<multiren::RenameWin>,
     pending_chmod: Option<Arc<std::sync::Mutex<Option<Vec<String>>>>>,
     last_mask: String,
-    /// files and folders remembered by Ctrl+C, for Ctrl+V
+    /// files and folders remembered by Ctrl+C / Ctrl+X, for Ctrl+V
     clip: Vec<PathBuf>,
+    /// they were cut: pasting moves them
+    clip_cut: bool,
     egui_ctx: egui::Context,
     // conflict dialog state
     conflict_key: Option<PathBuf>,
@@ -298,6 +300,7 @@ impl App {
             pending_chmod: None,
             last_mask: "*".into(),
             clip: vec![],
+            clip_cut: false,
             egui_ctx: cc.egui_ctx.clone(),
             conflict_key: None,
             conflict_all: false,

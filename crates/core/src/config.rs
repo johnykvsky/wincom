@@ -122,6 +122,7 @@ pub fn default_keys() -> BTreeMap<String, String> {
         ("Ctrl+Backslash", "root"),
         ("Ctrl+Home", "home_dir"),
         ("Ctrl+C", "clip_copy"),
+        ("Ctrl+X", "clip_cut"),
         ("Ctrl+V", "clip_paste"),
         ("Ctrl+A", "select_all"),
         ("Ctrl+Shift+A", "unselect_all"),

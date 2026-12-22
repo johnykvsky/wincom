@@ -47,6 +47,7 @@ impl App {
                 item(ui, &mut pick, "Copy...", Action::Copy);
                 item(ui, &mut pick, "Copy here as...", Action::CopyHere);
                 item(ui, &mut pick, "Copy to clipboard", Action::ClipCopy);
+                item(ui, &mut pick, "Cut to clipboard", Action::ClipCut);
                 item(ui, &mut pick, "Paste", Action::ClipPaste);
                 item(ui, &mut pick, "Move...", Action::Move);
                 item(ui, &mut pick, "Rename...", Action::Rename);
@@ -286,6 +287,7 @@ impl App {
                     item(ui, "Copy...", Action::Copy);
                     item(ui, "Copy here as...", Action::CopyHere);
                     item(ui, "Copy to clipboard", Action::ClipCopy);
+                    item(ui, "Cut to clipboard", Action::ClipCut);
                     item(ui, "Paste", Action::ClipPaste);
                     item(ui, "Move...", Action::Move);
                     item(ui, "Rename", Action::Rename);

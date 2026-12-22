@@ -14,7 +14,9 @@ pub enum Action {
     CopyHere,
     /// remember the selection for [`Action::ClipPaste`] (Ctrl+C)
     ClipCopy,
-    /// copy the remembered files into the current folder (Ctrl+V)
+    /// like [`Action::ClipCopy`], but pasting moves the files (Ctrl+X)
+    ClipCut,
+    /// copy (after a cut: move) the remembered files into the current folder (Ctrl+V)
     ClipPaste,
     Move,
     MkDir,
@@ -101,6 +103,7 @@ const NAMES: &[(&str, Action)] = &[
     ("copy", Action::Copy),
     ("copy_here", Action::CopyHere),
     ("clip_copy", Action::ClipCopy),
+    ("clip_cut", Action::ClipCut),
     ("clip_paste", Action::ClipPaste),
     ("move", Action::Move),
     ("mkdir", Action::MkDir),

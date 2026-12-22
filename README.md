@@ -61,7 +61,7 @@ owner:group, exact size and modification time. Turn it off with `"status_bar": f
 - **Terminal**: **Tools -> Open terminal here** (and Ctrl+Shift+T) opens a terminal in the current folder, using `terminal_open`.
 
 ## Mouse and hidden gestures
-- **Right-click a file**: Open, Open with, View, Edit, Copy/Paste/Move/Rename/Delete, New folder, Copy path, Checksums, Properties.
+- **Right-click a file**: Open, Open with, View, Edit, Copy/Cut/Paste/Move/Rename/Delete, New folder, Copy path, Checksums, Properties.
 - **Right-click a column header**: choose columns, exact sizes, reset widths. **Double-click a header border**: reset that column.
 - **Drag the gap between the panels**: resize them; **double-click it**: back to 50/50.
 - **Click a header title**: sort (click again to reverse). **Toolbar** (under the menu): icon buttons
@@ -127,8 +127,8 @@ archive) opens any of them as an archive. The format is recognised by the file's
 
 ## More features
 - **Select by mask** (`+` / `-`, or Mark menu): `*.jpg;*.png`, `?`, `| exclusions`. `*` inverts.
-- **Copy and paste** (`Ctrl+C` / `Ctrl+V`): copy the selected files and folders (or the one under the cursor), go to another folder in any
-  panel or tab, and paste them there. Works within wincom; other applications get the paths as text.
+- **Copy, cut and paste** (`Ctrl+C` / `Ctrl+X` / `Ctrl+V`): copy or cut the selected files and folders (or the one under the cursor), go to another folder in any
+  panel or tab, and paste them there. Cut files stay where they are until pasted, then they are moved. Works within wincom; other applications get the paths as text.
 - **Folder sizes**: Space/Insert on a folder selects it and calculates its size in the background; `Alt+Shift+Enter` calculates all folders.
 - **Copy/move conflicts**: an existing folder is asked about first - merge into it, skip, or rename - with "Apply to all folders";
   then each existing file - overwrite, skip, overwrite if newer, rename - with "Apply to all files". "Rename to" takes a plain
@@ -165,4 +165,4 @@ archive) opens any of them as an archive. The format is recognised by the file's
 - Folders are read and sorted on a worker thread: small ones appear instantly, huge ones show `..` and "Loading..." and fill in when ready (the UI never freezes).
 - The active folder of each panel is watched with inotify, so files created/deleted/renamed elsewhere show up immediately (no polling; idle CPU stays near zero).
 - Right-click a file for a menu: Open, **Open with** (applications registered for the file's MIME type from `.desktop` files, default first),
-  View, Edit, Copy/Paste/Move/Rename/Delete, New folder, Copy path, Checksums, Properties. The clicked row gets the cursor; an existing selection is kept.
+  View, Edit, Copy/Cut/Paste/Move/Rename/Delete, New folder, Copy path, Checksums, Properties. The clicked row gets the cursor; an existing selection is kept.
