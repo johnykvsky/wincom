@@ -52,8 +52,8 @@ fn pax_sparse_name(e: &mut tar::Entry<Box<dyn Read>>) -> io::Result<Option<Vec<u
     let mut name = e.path_bytes().into_owned();
     let mut sparse = false;
     if let Some(ext) = e.pax_extensions()? {
-        for x in ext {
-            let x = x?;
+        // the tar reader takes a value with a newline in it (a binary attribute) for broken records: skip those
+        for x in ext.flatten() {
             sparse |= x.key_bytes().starts_with(b"GNU.sparse.");
             if x.key_bytes() == b"GNU.sparse.name" {
                 name = x.value_bytes().to_vec();

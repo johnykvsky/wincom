@@ -404,7 +404,17 @@ fn same_file(src: &Path, dst: &Path) -> bool {
 
 const PART_PREFIX: &str = ".wincom_part_";
 
-/// Tells this computer from others that share a network folder (a hash of its name and machine id).
+/// What identifies this computer: its machine id, or its name where there is none (macOS). Not both: the name
+/// may change with the network, and leftovers written under the old one would never be cleaned up.
+fn host_key(machine: Vec<u8>, name: Vec<u8>) -> Vec<u8> {
+    if machine.trim_ascii().is_empty() {
+        name
+    } else {
+        machine
+    }
+}
+
+/// Tells this computer from others that share a network folder (a hash of [`host_key`]).
 fn host_id() -> u64 {
     static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *ID.get_or_init(|| {
@@ -412,8 +422,8 @@ fn host_id() -> u64 {
         unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) };
         let machine = fs::read("/etc/machine-id").unwrap_or_default();
         // FNV-1a
-        name.iter()
-            .chain(&machine)
+        host_key(machine, name.to_vec())
+            .iter()
             .fold(0xcbf2_9ce4_8422_2325, |h, &b| {
                 (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
             })
@@ -1876,6 +1886,14 @@ mod tests {
         p.cancel.store(true, Relaxed);
         assert_eq!(tree_size(&d, &p), 0);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_new_computer_name_does_not_change_the_host() {
+        let key = |m: &str, n: &str| host_key(m.into(), n.into());
+        assert_eq!(key("id\n", "home"), key("id\n", "work"));
+        assert_ne!(key("id\n", "home"), key("other\n", "home"));
+        assert_ne!(key("\n", "home"), key("", "work"));
     }
 
     /// Leftovers of a crashed wincom are removed; parts of a running one (ours) are not.

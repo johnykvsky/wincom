@@ -73,6 +73,8 @@ pub struct Tab {
     pub size_jobs: HashMap<String, Arc<SizeJob>>,
     /// directory load running on a worker thread (big folders)
     pub loading: Option<Loading>,
+    /// opened from the saved session: a path that is an archive means the inside of it
+    saved: bool,
     /// a look at the folder's time stamp, running on a worker thread
     mtime_check: Option<Receiver<(Location, Option<SystemTime>)>>,
     /// the folder changed while it was loading: load it once more afterwards
@@ -112,6 +114,8 @@ pub fn exists(loc: &Location) -> bool {
 
 pub struct Loaded {
     loc: Location,
+    /// `loc` was not a folder after all: what was listed in its place, and the name to put the cursor on
+    instead: Option<(Location, Option<String>)>,
     res: Result<Listing, (String, Option<wincom_core::archive::PasswordProblem>)>,
     mtime: Option<SystemTime>,
     space: Option<(u64, u64)>,
@@ -119,6 +123,15 @@ pub struct Loaded {
 
 impl Tab {
     pub fn new(loc: Location, show_hidden: bool, sort: Sort) -> Tab {
+        Tab::open(loc, show_hidden, sort, false)
+    }
+
+    /// A tab of the saved session.
+    pub fn restored(loc: Location, show_hidden: bool, sort: Sort) -> Tab {
+        Tab::open(loc, show_hidden, sort, true)
+    }
+
+    fn open(loc: Location, show_hidden: bool, sort: Sort, saved: bool) -> Tab {
         let mut t = Tab {
             loc,
             entries: vec![],
@@ -138,6 +151,7 @@ impl Tab {
             page_rows: 20,
             size_jobs: HashMap::new(),
             loading: None,
+            saved,
             mtime_check: None,
             stale: false,
             archive: None,
@@ -263,19 +277,28 @@ impl Tab {
             old.keep.filter(|_| old.from == from)
         });
         let (tx, rx) = std::sync::mpsc::channel();
-        let (loc, sort) = (self.loc.clone(), self.sort);
+        let (loc, sort, saved) = (self.loc.clone(), self.sort, self.saved);
         std::thread::spawn(move || {
-            let res = loc
-                .list(show_hidden)
+            let mut listed = loc.list(show_hidden);
+            let mut instead = None;
+            if matches!(&listed, Err(e) if e.kind() == std::io::ErrorKind::NotADirectory) {
+                instead = loc.instead(saved);
+                if let Some((l, _)) = &instead {
+                    listed = l.list(show_hidden);
+                }
+            }
+            let at = instead.as_ref().map_or(&loc, |(l, _)| l);
+            let res = listed
                 .map(|mut l| {
                     entry::sort_entries(&mut l.entries, sort);
                     l
                 })
                 .map_err(|e| (e.to_string(), wincom_core::archive::PasswordProblem::of(&e)));
-            let mtime = loc.mtime();
-            let space = loc.space();
+            let mtime = at.mtime();
+            let space = at.space();
             let _ = tx.send(Loaded {
                 loc,
+                instead,
                 res,
                 mtime,
                 space,
@@ -369,7 +392,11 @@ impl Tab {
             return;
         }
         let here = self.current().map(|e| e.name.clone());
-        let keep = keep.filter(|_| here == from);
+        let mut keep = keep.filter(|_| here == from);
+        if let Some((loc, select)) = l.instead {
+            self.loc = loc;
+            keep = select.or(keep);
+        }
         self.want_scroll |= keep.is_some() || self.cursor_in_view();
         let keep = keep.or(here);
         match l.res {
@@ -459,6 +486,7 @@ impl Tab {
         self.size_jobs.clear();
         self.mtime_check = None;
         self.loading = None;
+        self.saved = false;
         self.loc = loc;
         self.selected.clear();
         self.cursor = 0;
@@ -1418,6 +1446,46 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// What happens when the disk was too slow to say that a path is not a folder.
+    #[test]
+    fn a_file_or_archive_taken_for_a_folder_is_opened_properly() {
+        let d = std::env::temp_dir().join(format!("wincom_instead_{}", std::process::id()));
+        std::fs::create_dir_all(d.join("docs")).unwrap();
+        std::fs::write(d.join("docs/a"), "x").unwrap();
+        std::fs::write(d.join("b"), "x").unwrap();
+        let zip = d.join("z.zip");
+        let p = Arc::new(wincom_core::ops::Progress::new(
+            wincom_core::ops::Policy::Ask,
+        ));
+        let opts = wincom_core::archive::pack::PackOptions {
+            format: wincom_core::archive::pack::PackFormat::Zip,
+            level: 1,
+            password: None,
+            encrypt_names: false,
+        };
+        wincom_core::archive::pack::spawn(vec![d.join("docs")], zip.clone(), opts, p.clone());
+        while !p.finished.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let done = |mut t: Tab| {
+            while t.loading.is_some() {
+                t.poll_load(false);
+            }
+            assert_eq!(t.error, None);
+            (t.loc.clone(), t.current().unwrap().name.clone())
+        };
+        let open = |p: PathBuf| done(Tab::new(Location::Dir(p), false, Sort::default()));
+        let restored = |p: PathBuf| done(Tab::restored(Location::Dir(p), false, Sort::default()));
+        let dir = || Location::Dir(d.clone());
+        assert_eq!(open(d.join("b")), (dir(), "b".into()));
+        assert_eq!(open(zip.clone()), (dir(), "z.zip".into()));
+        assert_eq!(restored(zip.clone()).0, Location::archive_root(zip.clone()));
+        let inside = Location::from_path(&zip.join("docs")).unwrap();
+        assert_eq!(open(zip.join("docs")).0, inside);
+        assert_eq!(restored(zip.join("docs")).0, inside);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn changes_during_a_load_do_not_restart_it() {
         let d = std::env::temp_dir().join(format!("wincom_panel_{}", std::process::id()));
@@ -1439,6 +1507,7 @@ mod tests {
         // the running load still gets through (it was started before the file appeared) ...
         tx.send(Loaded {
             loc: d.clone().into(),
+            instead: None,
             res: Ok(Listing {
                 entries: vec![],
                 archive: None,

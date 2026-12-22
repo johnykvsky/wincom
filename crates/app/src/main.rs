@@ -105,7 +105,8 @@ struct App {
 type InfoKey = (PathBuf, Option<std::time::SystemTime>, u64);
 
 /// How long the UI waits for the disk when it needs an answer to go on. A network drive that stopped answering
-/// would block for minutes; past this the place is taken for a folder, and its listing loads in the background.
+/// would block for minutes; past this the place is taken for a folder, and its listing loads in the background
+/// (which also finds out if it is a file or an archive after all).
 const DISK_WAIT: Duration = Duration::from_millis(500);
 
 /// How often the session (tabs, panels) is saved if it changed, so that a crash or logout does not lose it.
@@ -245,7 +246,7 @@ impl App {
             };
             let mut tabs: Vec<Tab> = restore_all(paths)
                 .into_iter()
-                .map(|l| Tab::new(l, cfg.show_hidden, sort))
+                .map(|l| Tab::restored(l, cfg.show_hidden, sort))
                 .collect();
             if tabs.is_empty() {
                 tabs.push(Tab::new(home.clone().into(), cfg.show_hidden, sort));

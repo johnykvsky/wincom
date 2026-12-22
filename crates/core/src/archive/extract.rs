@@ -662,6 +662,27 @@ mod tests {
     }
 
     #[test]
+    fn an_attribute_with_a_newline_does_not_spoil_the_archive() {
+        let d = tmp("x_xattr");
+        let t = d.join("t.tar");
+        let mut b = ::tar::Builder::new(fs::File::create(&t).unwrap());
+        b.append_pax_extensions([("SCHILY.xattr.user.note", &b"one\ntwo"[..])])
+            .unwrap();
+        let mut h = ::tar::Header::new_ustar();
+        h.set_size(2);
+        h.set_mode(0o644);
+        b.append_data(&mut h, "f", &b"hi"[..]).unwrap();
+        b.into_inner().unwrap();
+        let a = Archive::open(&t).unwrap();
+        assert!(a.index.rejected.is_empty(), "{:?}", a.index.rejected);
+        let p = Progress::new(Policy::Ask);
+        run(&a, &all(&a), &d.join("out"), &p);
+        assert!(errors(&p).is_empty(), "{:?}", errors(&p));
+        assert_eq!(fs::read(d.join("out/f")).unwrap(), b"hi");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_time_before_1970_and_an_absurd_one() {
         let d = tmp("x_time");
         let t = d.join("t.tar");

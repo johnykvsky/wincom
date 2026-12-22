@@ -51,6 +51,21 @@ impl Location {
         })
     }
 
+    /// Where to go when this was taken for a folder (the disk was too slow to say) but is not one, and the name
+    /// to put the cursor on: the folder holding the file, or a folder inside an archive. `enter` = a path that
+    /// is itself an archive means the inside of it, as in saved tabs. Blocking: called on a worker thread.
+    pub fn instead(&self, enter: bool) -> Option<(Location, Option<String>)> {
+        let Location::Dir(p) = self else { return None };
+        if p.is_dir() {
+            return None;
+        }
+        if p.exists() && !(enter && archive::detect(p).is_some()) {
+            let name = p.file_name()?.to_string_lossy().into_owned();
+            return Some((Location::Dir(p.parent()?.to_path_buf()), Some(name)));
+        }
+        Location::from_path(p).map(|l| (l, None))
+    }
+
     /// The folder itself, when this location is a folder on disk (copy/move targets, new folders, renames,
     /// inotify, folder sizes need one).
     pub fn fs_dir(&self) -> Option<&Path> {
