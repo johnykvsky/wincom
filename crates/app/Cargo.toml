@@ -1,6 +1,6 @@
 [package]
 name = "wincom"
-version = "0.0.17"
+version = "0.0.18"
 edition = "2021"
 
 [dependencies]
@@ -19,7 +19,7 @@ ksni = { version = "0.3", default-features = false, features = ["blocking", "asy
 [target.'cfg(target_os = "macos")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 fontdb = "0.24"
-tray-icon = "0.28"
+tray-icon = { version = "0.29", default-features = false }
 # same versions eframe uses: the winit builder hook (no default menu) and the Dock activation policy
 winit = { version = "0.30", default-features = false }
 objc2 = "0.6"

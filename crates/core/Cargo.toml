@@ -1,6 +1,6 @@
 [package]
 name = "wincom-core"
-version = "0.0.17"
+version = "0.0.18"
 edition = "2021"
 
 [dependencies]
@@ -22,11 +22,11 @@ flate2 = "1.1"
 bzip2 = "0.6"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 ruzstd = "0.9"
-sevenz-rust2 = { version = "0.29", default-features = false, features = ["bzip2", "ppmd", "util", "aes256", "compress"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2", "ppmd", "util", "aes256", "compress"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 notify = { version = "9", default-features = false, features = ["macos_fsevent", "crossbeam-channel"] }
 
 [dev-dependencies]
-sevenz-rust2 = { version = "0.29", default-features = false, features = ["compress", "util", "aes256"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress", "util", "aes256"] }
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
