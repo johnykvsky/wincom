@@ -96,7 +96,7 @@ Dragging a selected entry takes the whole selection, dragging any other entry ta
 ## Viewer (F3)
 Opens in its own window; reads the file on demand, so any size opens instantly. Text only: no image/audio/video preview.
 - **Keys**: see [SHORTCUTS.md](SHORTCUTS.md#viewer-f3).
-- **Find** (`Ctrl+F` or `F7`): `Enter` = next, `Shift+Enter` = previous, wraps around, "Match case" (otherwise ASCII case is ignored); the match is highlighted.
+- **Find** (`Ctrl+F`, `F3` or `F7`): `Enter` or `F3` = next, `Shift+Enter` or `Shift+F3` = previous, wraps around, "Match case" (otherwise ASCII case is ignored); the match is highlighted.
   In hex mode type hex bytes (`65 6e 74`) or text.
 - **Select & copy**: drag with the mouse to select (Shift+click extends, dragging past the top/bottom edge scrolls), `Ctrl+A` selects all;
   `Ctrl+C` or right-click → "Copy to clipboard" copies it (at most 64 MiB). In hex mode a selection made in the hex column copies

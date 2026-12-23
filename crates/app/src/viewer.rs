@@ -616,20 +616,24 @@ impl ViewerWin {
                         });
                         ui.menu_button("Search", |ui| {
                             if ui
-                                .button(format!("Find...   {} / F7", keys::display_combo("Ctrl+F")))
+                                .button(format!(
+                                    "Find...   {} / F3 / F7",
+                                    keys::display_combo("Ctrl+F")
+                                ))
                                 .clicked()
                             {
                                 self.open_bar(Bar::Find);
                                 ui.close();
                             }
-                            if ui.button("Find next   Enter").clicked() {
+                            if ui.button("Find next   Enter / F3").clicked() {
                                 self.find(true);
                                 ui.close();
                             }
                             if ui
                                 .button(format!(
-                                    "Find previous   {}",
-                                    keys::display_combo("Shift+Enter")
+                                    "Find previous   {} / {}",
+                                    keys::display_combo("Shift+Enter"),
+                                    keys::display_combo("Shift+F3")
                                 ))
                                 .clicked()
                             {
@@ -824,6 +828,15 @@ impl ViewerWin {
                 self.open_bar(Bar::Find);
                 continue;
             }
+            // F3 opens the find bar; once there is text in it, it goes to the next match
+            if key == Key::F3 {
+                if self.bar == Bar::Find && !self.find_text.is_empty() {
+                    self.find(!m.shift);
+                } else {
+                    self.open_bar(Bar::Find);
+                }
+                continue;
+            }
             if m.command && key == Key::G {
                 self.open_bar(Bar::Goto);
                 continue;
@@ -853,7 +866,7 @@ impl ViewerWin {
                     }
                 }
                 Key::E => self.cycle_encoding(),
-                Key::Escape | Key::Q | Key::F10 | Key::F3 => *closed = true,
+                Key::Escape | Key::Q | Key::F10 => *closed = true,
                 Key::Num1 => self.set_mode(Mode::Text),
                 Key::Num3 => self.set_mode(Mode::Hex),
                 Key::Num4 => {

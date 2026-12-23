@@ -143,13 +143,13 @@ These keys are fixed.
 | Up, Down, PgUp, PgDn, Space, Backspace, Home, End | Scroll (Ctrl+Home: to the top when scrolled sideways) |
 | Left / Right | Scroll sideways (without word wrap; Ctrl = faster) |
 | Shift+mouse wheel | Scroll sideways |
-| Ctrl+F, F7 | Find |
-| Enter / Shift+Enter | Next / previous match |
+| Ctrl+F, F3, F7 | Find |
+| Enter / Shift+Enter, F3 / Shift+F3 | Next / previous match (F3: while the find bar is open) |
 | Ctrl+G | Go to a line, byte offset or percentage |
 | Ctrl+A | Select all |
 | Ctrl+C | Copy the selection |
 | Esc | Close the find / go-to bar, then the viewer |
-| Q, F3, F10 | Close the viewer |
+| Q, F10 | Close the viewer |
 
 ## Actions without a default key
 
