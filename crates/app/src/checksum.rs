@@ -1,4 +1,5 @@
 //! Checksum window: create checksums for the selected files, or verify a .md5/.sha1/.sha256/.sha512 file.
+use crate::dialogs::{default_button, hold};
 use crate::theme::Pal;
 use eframe::egui::{self, Align2, Key, RichText};
 use std::path::PathBuf;
@@ -24,7 +25,9 @@ pub struct ChecksumWin {
     /// name suggested for the saved checksum file (without extension)
     base: String,
     fresh: bool,
-    /// the user pressed Save and the file already exists: waiting for a second click
+    /// focus the default button as soon as the job is finished
+    focus: bool,
+    /// the user pressed Save and the file already exists: waiting for a second click (or Enter)
     confirm_overwrite: bool,
 }
 
@@ -44,6 +47,7 @@ impl ChecksumWin {
             job,
             base,
             fresh: true,
+            focus: true,
             confirm_overwrite: false,
         })
     }
@@ -60,6 +64,7 @@ impl ChecksumWin {
             job,
             base: String::new(),
             fresh: true,
+            focus: true,
             confirm_overwrite: false,
         }
     }
@@ -70,7 +75,7 @@ impl ChecksumWin {
             .is_some_and(|(_, e)| Algo::from_ext(e).is_some())
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, pal: &Pal) -> Result_ {
+    pub fn show(&mut self, ctx: &egui::Context, pal: &Pal, enter: bool) -> Result_ {
         let esc = !self.fresh && ctx.input(|i| i.key_pressed(Key::Escape));
         self.fresh = false;
         let mut out = Result_::Keep;
@@ -85,7 +90,17 @@ impl ChecksumWin {
         } else {
             "Verify checksums"
         };
-        egui::Window::new(title)
+        let focus = finished && std::mem::take(&mut self.focus);
+        // the default button: a click, or Enter while nothing else has the focus
+        let default = |ui: &mut egui::Ui, enabled: bool, text: &str| {
+            let idle = ui.memory(|m| m.focused().is_none());
+            let r = default_button(ui, enabled, text);
+            if focus && enabled && idle {
+                r.request_focus();
+            }
+            r.clicked() || (enabled && enter && idle)
+        };
+        let shown = egui::Window::new(title)
             .collapsible(false)
             .resizable(true)
             .default_width(760.0)
@@ -190,10 +205,7 @@ impl ChecksumWin {
                         } else {
                             format!("Save as {fname}")
                         };
-                        if ui
-                            .add_enabled(finished && count > 0, egui::Button::new(label))
-                            .clicked()
-                        {
+                        if default(ui, finished && count > 0, &label) {
                             let target = self.dir.join(&fname);
                             if !self.confirm_overwrite && target.symlink_metadata().is_ok() {
                                 self.confirm_overwrite = true;
@@ -209,15 +221,23 @@ impl ChecksumWin {
                             }
                         }
                     }
-                    if ui
-                        .button(if finished { "Close" } else { "Cancel" })
-                        .clicked()
-                    {
+                    // Close is the default once there is nothing (left) to save; Enter never stops a running job
+                    let nothing_to_save = matches!(self.mode, Mode::Verify(_)) || count == 0;
+                    let close = if !finished {
+                        ui.button("Cancel").clicked()
+                    } else if nothing_to_save {
+                        default(ui, true, "Close")
+                    } else {
+                        ui.button("Close").clicked()
+                    };
+                    if close {
                         out = Result_::Close;
                     }
                 });
             });
+        hold(ctx, &shown);
         if let Some(a) = new_algo {
+            self.focus = true;
             self.job.cancel.store(true, Relaxed);
             if let Mode::Create { paths, algo } = &mut self.mode {
                 *algo = a;

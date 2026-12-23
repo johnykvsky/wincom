@@ -1,4 +1,5 @@
 //! Find files dialog (Alt+F7).
+use crate::dialogs::{default_button, default_pressed, hold};
 use eframe::egui::{self, Align2, Key, Sense, Vec2};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -10,6 +11,15 @@ pub enum Outcome {
     Close,
     GoTo(PathBuf),
     View(PathBuf),
+}
+
+/// The fields that get the focus: the mask at first, then the one to correct.
+#[derive(PartialEq)]
+enum Field {
+    Root,
+    Mask,
+    Min,
+    Max,
 }
 
 pub struct SearchWin {
@@ -26,6 +36,8 @@ pub struct SearchWin {
     error: Option<String>,
     scroll: bool,
     fresh: bool,
+    /// focus this field in the next frame
+    focus: Option<Field>,
 }
 
 impl SearchWin {
@@ -44,6 +56,7 @@ impl SearchWin {
             error: None,
             scroll: false,
             fresh: true,
+            focus: Some(Field::Mask),
         }
     }
 
@@ -52,6 +65,7 @@ impl SearchWin {
         let root = PathBuf::from(self.root.trim());
         if !root.is_dir() {
             self.error = Some(format!("{}: not a directory", root.display()));
+            self.focus = Some(Field::Root);
             return;
         }
         let (min, max) = (search::parse_size(&self.min), search::parse_size(&self.max));
@@ -59,6 +73,8 @@ impl SearchWin {
             || (!self.max.trim().is_empty() && max.is_none())
         {
             self.error = Some("Size must look like 100, 10K, 1.5M or 2G".into());
+            let bad_min = !self.min.trim().is_empty() && min.is_none();
+            self.focus = Some(if bad_min { Field::Min } else { Field::Max });
             return;
         }
         self.error = None;
@@ -83,15 +99,14 @@ impl SearchWin {
         self.state.as_ref().is_some_and(|s| !s.done.load(Relaxed))
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, size: f32) -> Outcome {
+    pub fn show(&mut self, ctx: &egui::Context, size: f32, enter: bool) -> Outcome {
         let mut out = Outcome::None;
-        let (esc, enter, up, down, f3) = if self.fresh {
-            (false, false, false, false, false)
+        let (esc, up, down, f3) = if self.fresh {
+            (false, false, false, false)
         } else {
             ctx.input(|i| {
                 (
                     i.key_pressed(Key::Escape),
-                    i.key_pressed(Key::Enter),
                     i.key_pressed(Key::ArrowUp),
                     i.key_pressed(Key::ArrowDown),
                     i.key_pressed(Key::F3),
@@ -99,13 +114,14 @@ impl SearchWin {
             })
         };
         self.fresh = false;
+        let focus = self.focus.take();
         let n = self
             .state
             .as_ref()
             .map(|s| s.results.lock().unwrap().len())
             .unwrap_or(0);
         let typing = ctx.memory(|m| m.focused().is_some());
-        egui::Window::new("Find files")
+        let shown = egui::Window::new("Find files")
             .collapsible(false)
             .default_size([780.0, 560.0])
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -116,23 +132,31 @@ impl SearchWin {
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
                         ui.label("Search in:");
-                        go |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.root)
-                                    .desired_width(f32::INFINITY),
-                            )
-                            .lost_focus()
-                            && enter;
+                        let root = ui.add(
+                            egui::TextEdit::singleline(&mut self.root).desired_width(f32::INFINITY),
+                        );
+                        if focus == Some(Field::Root) {
+                            root.request_focus();
+                        }
+                        go |= root.lost_focus() && enter;
                         ui.end_row();
                         ui.label("File mask:");
-                        go |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.mask)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("*.rs;*.toml | target*"),
-                            )
-                            .lost_focus()
-                            && enter;
+                        let mask = egui::TextEdit::singleline(&mut self.mask)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("*.rs;*.toml | target*")
+                            .show(ui);
+                        if focus == Some(Field::Mask) {
+                            // ready to type a mask over the selected "*"
+                            mask.response.request_focus();
+                            let all = egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(self.mask.chars().count()),
+                            );
+                            let mut st = mask.state.clone();
+                            st.cursor.set_char_range(Some(all));
+                            st.store(ctx, mask.response.id);
+                        }
+                        go |= mask.response.lost_focus() && enter;
                         ui.end_row();
                         ui.label("Text inside:");
                         go |= ui
@@ -147,9 +171,19 @@ impl SearchWin {
                         ui.label("Size:");
                         ui.horizontal(|ui| {
                             ui.label("from");
-                            ui.add(egui::TextEdit::singleline(&mut self.min).desired_width(70.0));
+                            let min = egui::TextEdit::singleline(&mut self.min).desired_width(70.0);
+                            let r = ui.add(min);
+                            if focus == Some(Field::Min) {
+                                r.request_focus();
+                            }
+                            go |= r.lost_focus() && enter;
                             ui.label("to");
-                            ui.add(egui::TextEdit::singleline(&mut self.max).desired_width(70.0));
+                            let max = egui::TextEdit::singleline(&mut self.max).desired_width(70.0);
+                            let r = ui.add(max);
+                            if focus == Some(Field::Max) {
+                                r.request_focus();
+                            }
+                            go |= r.lost_focus() && enter;
                             ui.label("(e.g. 10K, 1.5M)");
                         });
                         ui.end_row();
@@ -164,13 +198,18 @@ impl SearchWin {
                         if ui.button("Stop").clicked() {
                             self.stop();
                         }
-                    } else if ui.button("Start search").clicked() {
-                        go = true;
+                    } else if n == 0 {
+                        go |= default_pressed(ui, true, "Start search", enter);
+                    } else {
+                        go |= ui.button("Start search").clicked();
                     }
-                    if ui
-                        .add_enabled(n > 0, egui::Button::new("Go to file"))
-                        .clicked()
-                    {
+                    // with results, Enter outside the fields goes to the selected one (handled below)
+                    let goto = if n > 0 {
+                        default_button(ui, true, "Go to file")
+                    } else {
+                        ui.add_enabled(false, egui::Button::new("Go to file"))
+                    };
+                    if goto.clicked() {
                         out = self.pick(false);
                     }
                     if ui
@@ -185,6 +224,7 @@ impl SearchWin {
                 });
                 if go && !self.running() {
                     self.start();
+                    ctx.request_repaint();
                 }
                 if let Some(e) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, e);
@@ -251,6 +291,7 @@ impl SearchWin {
                     }
                 });
             });
+        hold(ctx, &shown);
         if !typing && n > 0 {
             if down {
                 self.sel = (self.sel + 1).min(n - 1);

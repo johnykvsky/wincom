@@ -326,7 +326,8 @@ impl App {
                     {
                         hold_toggle = true;
                     }
-                    if ui.button("Close").clicked() {
+                    // Enter: see `on_key`
+                    if dialogs::default_button(ui, true, "Close").clicked() {
                         close = true;
                     }
                 });

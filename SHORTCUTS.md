@@ -111,7 +111,7 @@ settings, or bind `pack` to another key.
 |---|---|---|
 | F9, Ctrl+Shift+T | Open a terminal in the current folder | `terminal` |
 | Ctrl+Shift+Q | Operations queue | `operations` |
-| Esc | Close the operations window | *fixed* |
+| Enter, Esc | Close the operations window | *fixed* |
 | F10 | Quit | `quit` |
 | Alt+F4 | Window manager close: minimizes to the tray when the tray is on | *fixed* |
 
@@ -119,11 +119,15 @@ settings, or bind `pack` to another key.
 
 | Key | Does |
 |---|---|
-| Enter | Start / OK |
+| Enter | The outlined default button (OK, Yes, Rename, Save, Close, ...); a button reached with Tab is pressed instead |
+| Tab, Shift+Tab | Next / previous field or button of the dialog |
 | Esc | Cancel / close |
 | F2 | Add to queue (copy, move, delete, pack and extract dialogs) |
 
-In **Find files**: Enter goes to the selected file, Up / Down move through the results, F3 views the file.
+When a **file already exists**, Enter skips it (nothing is overwritten); for a folder it merges. In the "Rename to" field
+Enter renames.
+
+In **Find files**: Enter in a field starts the search, then Enter goes to the selected file, Up / Down move through the results, F3 views the file.
 
 ## Viewer (F3)
 

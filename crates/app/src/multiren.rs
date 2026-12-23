@@ -91,18 +91,22 @@ impl RenameWin {
         self.opts.name_mask = m.into();
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, size: f32) -> Outcome {
+    pub fn show(&mut self, ctx: &egui::Context, size: f32, enter: bool) -> Outcome {
         let mut out = Outcome::None;
         let esc = !self.fresh && ctx.input(|i| i.key_pressed(Key::Escape));
-        self.fresh = false;
+        let first = std::mem::take(&mut self.fresh);
         if self.preview.opts != self.opts {
             self.preview = Preview::new(&self.dir, &self.items, &self.raws, &self.opts);
         }
         let (changes, bad) = (self.preview.changes(), self.preview.bad());
         let mut apply = false;
-        egui::Window::new("Multi-Rename Tool").collapsible(false).default_size([820.0, 600.0]).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let focused = ctx.memory(|m| m.focused());
+        let shown = egui::Window::new("Multi-Rename Tool").collapsible(false).default_size([820.0, 600.0]).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             egui::Grid::new("rform").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Name:"); ui.add(egui::TextEdit::singleline(&mut self.opts.name_mask).desired_width(f32::INFINITY)); ui.end_row();
+                ui.label("Name:");
+                let name = ui.add(egui::TextEdit::singleline(&mut self.opts.name_mask).desired_width(f32::INFINITY));
+                if first { name.request_focus(); }
+                ui.end_row();
                 ui.label("Extension:"); ui.add(egui::TextEdit::singleline(&mut self.opts.ext_mask).desired_width(f32::INFINITY)); ui.end_row();
                 ui.label("Find:");
                 ui.horizontal(|ui| {
@@ -145,13 +149,18 @@ impl RenameWin {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.add_enabled(bad == 0 && changes > 0, egui::Button::new(format!("Rename {changes} file(s)"))).clicked() {
+                if crate::dialogs::default_pressed(ui, bad == 0 && changes > 0, format!("Rename {changes} file(s)"), enter) {
                     apply = true;
                 }
                 if ui.button("Cancel").clicked() { out = Outcome::Close; }
                 if bad > 0 { ui.colored_label(ui.visuals().error_fg_color, format!("{bad} name(s) have problems")); }
             });
         });
+        crate::dialogs::hold(ctx, &shown);
+        // Enter in a field while there is nothing (valid) to rename: go on typing there
+        if let (true, false, Some(id)) = (enter, apply, focused) {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
         if apply {
             if let Some(pairs) = self.final_pairs() {
                 out = Outcome::Apply(pairs);

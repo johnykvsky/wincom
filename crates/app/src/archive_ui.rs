@@ -277,6 +277,8 @@ pub(super) struct PackDialog {
     repeat: String,
     encrypt_names: bool,
     first: bool,
+    /// the repeated password was wrong: focus its field
+    first_repeat: bool,
     error: Option<String>,
 }
 
@@ -331,6 +333,7 @@ impl App {
             repeat: String::new(),
             encrypt_names: true,
             first: true,
+            first_repeat: false,
             error: None,
         })));
     }
@@ -346,7 +349,7 @@ impl App {
         use wincom_core::archive::pack::PackFormat;
         let (mut ok, mut queued, mut cancel) = (false, ctx.input(|i| i.key_pressed(Key::F2)), esc);
         ok |= queued;
-        egui::Window::new("Create archive")
+        let shown = egui::Window::new("Create archive")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -359,7 +362,6 @@ impl App {
                     out.response.request_focus();
                     d.first = false;
                 }
-                let mut typing = out.response.has_focus();
                 ui.horizontal(|ui| {
                     ui.label("Format:");
                     for f in PackFormat::ALL {
@@ -381,24 +383,22 @@ impl App {
                 if d.format.encrypts() {
                     ui.separator();
                     ui.label("Password (optional, AES-256):");
-                    let a = ui.add(
+                    ui.add(
                         egui::TextEdit::singleline(&mut d.password)
                             .password(true)
                             .desired_width(300.0),
                     );
-                    let b = if d.password.is_empty() {
-                        None
-                    } else {
+                    if !d.password.is_empty() {
                         ui.label("Repeat the password:");
-                        Some(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut d.repeat)
-                                    .password(true)
-                                    .desired_width(300.0),
-                            ),
-                        )
-                    };
-                    typing |= a.has_focus() || b.is_some_and(|b| b.has_focus());
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut d.repeat)
+                                .password(true)
+                                .desired_width(300.0),
+                        );
+                        if std::mem::take(&mut d.first_repeat) {
+                            r.request_focus();
+                        }
+                    }
                     if d.format == PackFormat::SevenZ && !d.password.is_empty() {
                         ui.checkbox(&mut d.encrypt_names, "Encrypt file names too");
                     }
@@ -410,16 +410,15 @@ impl App {
                     ui.colored_label(egui::Color32::from_rgb(0xe0, 0x60, 0x60), e);
                 }
                 ui.horizontal(|ui| {
-                    ok |= ui.button("OK").clicked();
+                    ok |= dialogs::default_pressed(ui, true, "OK", enter);
                     if ui.button("Add to queue (F2)").clicked() {
                         ok = true;
                         queued = true;
                     }
                     cancel |= ui.button("Cancel").clicked();
                 });
-                // Enter in any field (it has just lost focus) confirms
-                ok |= enter && !typing;
             });
+        dialogs::hold(ctx, &shown);
         if cancel {
             return false;
         }
@@ -430,6 +429,13 @@ impl App {
             Ok(()) => false,
             Err(e) => {
                 d.error = Some(e);
+                // back to the field to correct
+                d.first_repeat = !d.path.trim().is_empty()
+                    && d.format.encrypts()
+                    && !d.password.is_empty()
+                    && d.password != d.repeat;
+                d.first = !d.first_repeat;
+                ctx.request_repaint();
                 true
             }
         }

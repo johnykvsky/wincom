@@ -60,12 +60,12 @@ pub(super) enum Modal {
 }
 
 impl App {
-    pub(super) fn show_modal(&mut self, ctx: &egui::Context) {
+    /// `enter`: Enter was pressed while this dialog was already open.
+    pub(super) fn show_modal(&mut self, ctx: &egui::Context, enter: bool) {
         let Some(mut modal) = self.modal.take() else {
             return;
         };
         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-        let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         let mut keep = true;
         let win = |t: &str| {
             egui::Window::new(t.to_string())
@@ -100,7 +100,7 @@ impl App {
                 let width = (text_w + 24.0).clamp(460.0, max_w);
                 let outer = width + egui::Frame::window(&style).total_margin().sum().x;
                 let window = win(title).min_width(outer).max_width(outer);
-                window.show(ctx, |ui| {
+                let shown = window.show(ctx, |ui| {
                     ui.set_width(width);
                     ui.label(label.as_str());
                     let out = egui::TextEdit::singleline(text)
@@ -123,9 +123,7 @@ impl App {
                         *first = false;
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
-                            ok = true;
-                        }
+                        ok |= default_pressed(ui, true, "OK", enter);
                         if kind.is_transfer() && ui.button("Add to queue (F2)").clicked() {
                             ok = true;
                             queued = true;
@@ -134,10 +132,8 @@ impl App {
                             keep = false;
                         }
                     });
-                    if enter && out.response.lost_focus() {
-                        ok = true;
-                    }
                 });
+                hold(ctx, &shown);
                 if esc {
                     keep = false;
                 }
@@ -153,7 +149,7 @@ impl App {
                 sources,
                 permanent,
             } => {
-                let answer = ask_delete(ctx, title, msg);
+                let answer = ask_delete(ctx, title, msg, enter);
                 keep = answer == Confirm::Open;
                 if matches!(answer, Confirm::Yes | Confirm::Queue) {
                     let k = if *permanent {
@@ -166,22 +162,24 @@ impl App {
             }
             Modal::Pack(d) => keep = self.show_pack(ctx, d, enter, esc),
             Modal::Message { title, msg } => {
-                win(title).show(ctx, |ui| {
+                let shown = win(title).show(ctx, |ui| {
                     ui.label(msg.as_str());
-                    if ui.button("OK").clicked() || enter {
+                    if message_ok(ui, enter) {
                         keep = false;
                     }
                 });
+                hold(ctx, &shown);
                 if esc {
                     keep = false;
                 }
             }
             Modal::About => {
-                win("About").show(ctx, |ui| {
+                let shown = win("About").show(ctx, |ui| {
                     ui.heading(format!("wincom {}", env!("CARGO_PKG_VERSION")));
                     ui.label("A fast, simple two-panel file manager.\nInspired by Total Commander and Double Commander.");
-                    if ui.button("OK").clicked() || enter { keep = false; }
+                    if message_ok(ui, enter) { keep = false; }
                 });
+                hold(ctx, &shown);
                 if esc {
                     keep = false;
                 }
@@ -212,7 +210,7 @@ impl App {
                     *sel = (*sel).min(n - 1);
                 }
                 let mut go: Option<PathBuf> = None;
-                win("Hotlist").show(ctx, |ui| {
+                let shown = win("Hotlist").show(ctx, |ui| {
                     ui.set_min_width(320.0);
                     for (i, h) in self.cfg.hotlist.iter().enumerate() {
                         let r = ui.add_sized(
@@ -224,7 +222,9 @@ impl App {
                         }
                     }
                 });
-                if enter && n > 0 {
+                hold(ctx, &shown);
+                // Enter on an entry reached with Tab has already picked that one
+                if enter && n > 0 && go.is_none() {
                     go = Some(expand(&self.cfg.hotlist[*sel], Path::new("/")));
                 }
                 if esc {
@@ -364,38 +364,210 @@ impl App {
         ctx: &egui::Context,
         p: &Arc<Progress>,
         c: &ops::Conflict,
-        esc: bool,
+        keys: bool,
     ) {
-        if self.conflict_key.as_ref() != Some(&c.dst) {
+        let first = self.conflict_key.as_ref() != Some(&c.dst);
+        if first {
             self.conflict_key = Some(c.dst.clone());
             self.conflict_name = c.suggested.clone();
             self.conflict_all = false;
         }
-        let fmt = |t: Option<std::time::SystemTime>| {
-            t.map(|t| {
-                chrono::DateTime::<chrono::Local>::from(t)
-                    .format("%Y-%m-%d %H:%M:%S")
-                    .to_string()
+        let (decision, cancel) = ask_conflict(
+            ctx,
+            c,
+            &mut self.conflict_name,
+            &mut self.conflict_all,
+            first,
+            keys,
+            self.modal.is_none(),
+        );
+        if cancel {
+            p.cancel.store(true, Relaxed);
+        }
+        if let Some(d) = decision {
+            p.resolve(d, self.conflict_all);
+            self.conflict_key = None;
+        }
+    }
+
+    /// The conflict question of the first operation that is waiting for an answer.
+    /// `keys`: no other dialog is open, so Enter and Esc belong to this one.
+    pub(super) fn show_pending_conflict(&mut self, ctx: &egui::Context, keys: bool) {
+        let pending = self.queue.jobs.iter().find_map(|j| {
+            j.progress.clone().and_then(|p| {
+                let c = p.conflict.lock().unwrap().clone();
+                c.map(|c| (p, c))
             })
-            .unwrap_or_else(|| "-".into())
-        };
-        let (newer_src, newer_dst) = match (c.src_mtime, c.dst_mtime) {
-            (Some(a), Some(b)) => (a > b, b > a),
-            _ => (false, false),
-        };
-        let all = self.conflict_all;
-        let mut decision: Option<Decision> = None;
-        let title = if c.is_dir {
-            "Folder already exists"
-        } else {
-            "File already exists"
-        };
-        let name_problem = wincom_core::fsx::invalid_name(&self.conflict_name);
-        egui::Window::new(title)
+        });
+        if let Some((p, c)) = pending {
+            self.show_conflict(ctx, &p, &c, keys);
+        }
+    }
+}
+
+/// The state of the delete question.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Confirm {
+    Open,
+    Yes,
+    No,
+    Queue,
+}
+
+/// Draws the delete question. Enter means Yes, unless Tab went to another button: then it presses that one.
+pub(super) fn ask_delete(ctx: &egui::Context, title: &str, msg: &str, enter: bool) -> Confirm {
+    let key = |k| ctx.input(|i| i.key_pressed(k));
+    let (mut yes, mut no, mut queue) = (false, key(Key::Escape), key(Key::F2));
+    let shown = egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let first = just_opened(ui);
+            ui.label(msg);
+            ui.horizontal(|ui| {
+                yes = default_focused(ui, "Yes", enter, first);
+                let n = ui.button("No");
+                let q = ui.button("Add to queue (F2)");
+                no |= n.clicked();
+                queue |= q.clicked();
+            });
+        });
+    hold(ctx, &shown);
+    // when in doubt, nothing is deleted
+    match (no, queue, yes) {
+        (true, ..) => Confirm::No,
+        (_, true, _) => Confirm::Queue,
+        (_, _, true) => Confirm::Yes,
+        _ => Confirm::Open,
+    }
+}
+
+/// Where F2 renames to. `None` = nothing to do (the text is unchanged, which also keeps names that are not
+/// valid UTF-8 intact). A plain name is taken exactly as typed - spaces included; a path (with `/` or `~`)
+/// moves the file.
+pub(super) fn rename_target(text: &str, original: &str, cwd: &Path) -> Option<PathBuf> {
+    if text == original || text.trim().is_empty() {
+        return None;
+    }
+    Some(if text.contains('/') || text.starts_with('~') {
+        expand_exact(text, cwd)
+    } else {
+        cwd.join(text)
+    })
+}
+
+fn nothing_focused(ui: &egui::Ui) -> bool {
+    ui.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(ui.ctx())
+}
+
+/// The button Enter stands for, drawn with an outline so that it shows.
+pub(super) fn default_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    text: impl Into<String>,
+) -> egui::Response {
+    let outline = egui::Stroke::new(2.0, ui.visuals().selection.bg_fill);
+    ui.add_enabled(enabled, egui::Button::new(text.into()).stroke(outline))
+}
+
+/// Draws a dialog's default button; true if it was clicked, or Enter was pressed. A text field gives up the
+/// focus on Enter, so this works from fields drawn before the button; when Tab went to another button or a
+/// checkbox, Enter belongs to that one.
+pub(super) fn default_pressed(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    text: impl Into<String>,
+    enter: bool,
+) -> bool {
+    default_button(ui, enabled, text).clicked() || (enabled && enter && nothing_focused(ui))
+}
+
+/// Like `default_pressed`; `focus` puts the keyboard focus on the button, so that Tab goes on from there.
+pub(super) fn default_focused(ui: &mut egui::Ui, text: &str, enter: bool, focus: bool) -> bool {
+    let r = default_button(ui, true, text);
+    let pressed = r.clicked() || (enter && !focus && nothing_focused(ui));
+    if focus {
+        r.request_focus();
+    }
+    pressed
+}
+
+/// The only button of a message: Enter always presses it.
+fn message_ok(ui: &mut egui::Ui, enter: bool) -> bool {
+    let first = just_opened(ui);
+    default_focused(ui, "OK", enter, first) || enter
+}
+
+/// True in the first frame this window is shown (again).
+fn just_opened(ui: &egui::Ui) -> bool {
+    let now = ui.ctx().cumulative_pass_nr();
+    let id = ui.scope_id().with("last_shown");
+    let last = ui.data_mut(|d| {
+        let last = d.get_temp::<u64>(id);
+        d.insert_temp(id, now);
+        last
+    });
+    last.is_none_or(|l| now > l + 1)
+}
+
+/// Makes the dialog just drawn the topmost one, and modal: Tab stays inside it, and clicks beside it do nothing
+/// (an invisible backdrop below it takes them). With several dialogs open, the one drawn last wins.
+pub(super) fn hold<R>(ctx: &egui::Context, shown: &Option<egui::InnerResponse<R>>) {
+    let Some(shown) = shown else { return };
+    let rect = ctx.content_rect();
+    let backdrop = egui::Area::new(egui::Id::unique("dialog_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            ui.allocate_response(rect.size(), egui::Sense::click_and_drag());
+        });
+    let layer = shown.response.layer_id;
+    ctx.move_to_top(backdrop.response.layer_id);
+    ctx.move_to_top(layer);
+    ctx.memory_mut(|m| m.set_modal_layer(layer));
+}
+
+/// Draws the "already exists" question: the answer, and whether to cancel the whole operation.
+/// `first`: this question was not shown before. `keys`: Enter and Esc are meant for it.
+pub(super) fn ask_conflict(
+    ctx: &egui::Context,
+    c: &ops::Conflict,
+    name: &mut String,
+    all: &mut bool,
+    first: bool,
+    keys: bool,
+    enabled: bool,
+) -> (Option<Decision>, bool) {
+    let fmt = |t: Option<std::time::SystemTime>| {
+        t.map(|t| {
+            chrono::DateTime::<chrono::Local>::from(t)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| "-".into())
+    };
+    let (newer_src, newer_dst) = match (c.src_mtime, c.dst_mtime) {
+        (Some(a), Some(b)) => (a > b, b > a),
+        _ => (false, false),
+    };
+    let mut decision: Option<Decision> = None;
+    let title = if c.is_dir {
+        "Folder already exists"
+    } else {
+        "File already exists"
+    };
+    let name_problem = wincom_core::fsx::invalid_name(name);
+    let key = |k| keys && ctx.input(|i| i.key_pressed(k));
+    let (enter, mut cancel) = (key(Key::Enter), key(Key::Escape));
+    let shown = egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
                 ui.set_min_width(520.0);
                 ui.label(egui::RichText::new(c.dst.display().to_string()).strong());
                 ui.add_space(4.0);
@@ -433,13 +605,22 @@ impl App {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .button(if c.is_dir { "Merge into it" } else { "Overwrite" })
-                        .clicked()
-                    {
+                    // Enter must not lose data: it merges folders, but skips files
+                    let (yes, skip) = if c.is_dir {
+                        (default_button(ui, true, "Merge into it"), ui.button("Skip"))
+                    } else {
+                        (ui.button("Overwrite"), default_button(ui, true, "Skip"))
+                    };
+                    let default = if c.is_dir { &yes } else { &skip };
+                    let enter = enter && nothing_focused(ui);
+                    // focused, so that Tab goes on to the other buttons
+                    if first && keys && c.problem.is_none() && nothing_focused(ui) {
+                        default.request_focus();
+                    }
+                    if yes.clicked() || (enter && c.is_dir) {
                         decision = Some(Decision::Overwrite);
                     }
-                    if ui.button("Skip").clicked() {
+                    if skip.clicked() || (enter && !c.is_dir) {
                         decision = Some(Decision::Skip);
                     }
                     if !c.is_dir && ui.button("Overwrite if newer").clicked() {
@@ -447,22 +628,28 @@ impl App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(name_problem.is_none(), egui::Button::new("Rename to:"))
-                        .clicked()
-                    {
-                        decision = Some(Decision::Rename(self.conflict_name.clone()));
+                    let button =
+                        ui.add_enabled(name_problem.is_none(), egui::Button::new("Rename to:"));
+                    let field = ui.add(egui::TextEdit::singleline(name).desired_width(300.0));
+                    // the name typed before was refused: go on typing
+                    if first && keys && c.problem.is_some() {
+                        field.request_focus();
                     }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.conflict_name).desired_width(300.0),
-                    );
+                    // Enter in the field renames; the name may have changed in this very frame
+                    if button.clicked() || (enter && field.lost_focus()) {
+                        if wincom_core::fsx::invalid_name(name).is_none() {
+                            decision = Some(Decision::Rename(name.clone()));
+                        } else {
+                            field.request_focus();
+                        }
+                    }
                 });
                 if let Some(problem) = name_problem.map(str::to_string).or(c.problem.clone()) {
                     ui.colored_label(ui.visuals().error_fg_color, problem);
                 }
                 ui.horizontal(|ui| {
                     ui.checkbox(
-                        &mut self.conflict_all,
+                        all,
                         if c.is_dir {
                             "Apply to all folders"
                         } else {
@@ -471,83 +658,15 @@ impl App {
                     );
                     ui.add_space(20.0);
                     if ui.button("Cancel operation").clicked() {
-                        p.cancel.store(true, Relaxed);
+                        cancel = true;
                     }
                 });
             });
-        let _ = all;
-        if esc {
-            p.cancel.store(true, Relaxed);
-        }
-        if let Some(d) = decision {
-            p.resolve(d, self.conflict_all);
-            self.conflict_key = None;
-        }
+    if keys {
+        hold(ctx, &shown);
+    } else if let (true, Some(w)) = (enabled, &shown) {
+        // over a tool window: that one keeps the keyboard, but the question can be seen and clicked
+        ctx.move_to_top(w.response.layer_id);
     }
-
-    /// The conflict question of the first operation that is waiting for an answer.
-    pub(super) fn show_pending_conflict(&mut self, ctx: &egui::Context) {
-        let pending = self.queue.jobs.iter().find_map(|j| {
-            j.progress.clone().and_then(|p| {
-                let c = p.conflict.lock().unwrap().clone();
-                c.map(|c| (p, c))
-            })
-        });
-        if let Some((p, c)) = pending {
-            // with another dialog open, Esc belongs to that one: it must not also cancel the operation
-            let esc = self.modal.is_none() && ctx.input(|i| i.key_pressed(Key::Escape));
-            self.show_conflict(ctx, &p, &c, esc);
-        }
-    }
-}
-
-/// The state of the delete question.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Confirm {
-    Open,
-    Yes,
-    No,
-    Queue,
-}
-
-/// Draws the delete question. Enter means Yes, unless Tab went to another button: then it presses that one.
-pub(super) fn ask_delete(ctx: &egui::Context, title: &str, msg: &str) -> Confirm {
-    let key = |k| ctx.input(|i| i.key_pressed(k));
-    let (mut yes, mut no, mut queue) = (false, key(Key::Escape), key(Key::F2));
-    egui::Window::new(title)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            ui.label(msg);
-            ui.horizontal(|ui| {
-                let y = ui.button("Yes");
-                let n = ui.button("No");
-                let q = ui.button("Add to queue (F2)");
-                yes = y.clicked() || (key(Key::Enter) && !n.has_focus() && !q.has_focus());
-                no |= n.clicked();
-                queue |= q.clicked();
-            });
-        });
-    // when in doubt, nothing is deleted
-    match (no, queue, yes) {
-        (true, ..) => Confirm::No,
-        (_, true, _) => Confirm::Queue,
-        (_, _, true) => Confirm::Yes,
-        _ => Confirm::Open,
-    }
-}
-
-/// Where F2 renames to. `None` = nothing to do (the text is unchanged, which also keeps names that are not
-/// valid UTF-8 intact). A plain name is taken exactly as typed - spaces included; a path (with `/` or `~`)
-/// moves the file.
-pub(super) fn rename_target(text: &str, original: &str, cwd: &Path) -> Option<PathBuf> {
-    if text == original || text.trim().is_empty() {
-        return None;
-    }
-    Some(if text.contains('/') || text.starts_with('~') {
-        expand_exact(text, cwd)
-    } else {
-        cwd.join(text)
-    })
+    (decision, cancel)
 }

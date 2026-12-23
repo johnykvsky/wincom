@@ -126,14 +126,10 @@ impl PropsWin {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> Outcome {
+    pub fn show(&mut self, ctx: &egui::Context, enter: bool) -> Outcome {
         let mut out = Outcome::None;
-        let (esc, enter) = if self.fresh {
-            (false, false)
-        } else {
-            ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)))
-        };
-        self.fresh = false;
+        let esc = !self.fresh && ctx.input(|i| i.key_pressed(Key::Escape));
+        let first = std::mem::take(&mut self.fresh);
         let title = if self.infos.len() == 1 {
             format!(
                 "Properties - {}",
@@ -146,7 +142,7 @@ impl PropsWin {
         } else {
             format!("Properties - {} items", self.infos.len())
         };
-        egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let shown = egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.set_min_width(440.0);
             let fmt = |t: Option<std::time::SystemTime>| t.map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(|| "-".into());
             egui::Grid::new("pinfo").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
@@ -197,12 +193,13 @@ impl PropsWin {
             if self.any_dir { ui.checkbox(&mut self.recursive, "Apply to folder contents (recursive)").on_hover_text("Folders that stay readable also stay enterable: 644 gives files 644 and folders 755"); }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("OK").clicked() || enter {
+                if crate::dialogs::default_focused(ui, "OK", enter, first) {
                     out = Outcome::Apply { paths: self.paths.clone(), on: self.set, off: self.clear, recursive: self.recursive };
                 }
                 if ui.button("Cancel").clicked() || esc { out = Outcome::Close; }
             });
         });
+        crate::dialogs::hold(ctx, &shown);
         if let Some(j) = &self.job {
             if matches!(out, Outcome::Close | Outcome::Apply { .. }) {
                 j.cancel.store(true, Relaxed);

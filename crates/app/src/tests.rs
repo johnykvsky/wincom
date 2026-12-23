@@ -410,13 +410,14 @@ fn enter_on_no_does_not_delete() {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                got = dialogs::ask_delete(ui.ctx(), "Delete", "Delete it?");
+                got =
+                    dialogs::ask_delete(ui.ctx(), "Delete", "Delete it?", key == Some(Key::Enter));
             });
             out.textures_delta.clear();
         }
         got
     };
-    assert_eq!([0, 1, 2, 3].map(answer), [Yes, Yes, No, Queue]);
+    assert_eq!([0, 1, 2].map(answer), [Yes, No, Queue]);
 }
 
 /// Ctrl+C / Ctrl+X / Ctrl+V arrive from egui as clipboard events and must still go through the key map.
@@ -440,4 +441,237 @@ fn clipboard_events_reach_the_key_map() {
 fn clipboard_text_is_one_path_per_line() {
     let src = [PathBuf::from("/d/a b"), PathBuf::from("/d/c")];
     assert_eq!(actions::clip_text(&src), "/d/a b\n/d/c");
+}
+
+/// Runs one frame per entry of `keys` and hands `ui` whether Enter was pressed in it.
+fn frames(keys: &[Option<Key>], mut ui: impl FnMut(&egui::Context, usize, bool)) {
+    let ctx = egui::Context::default();
+    for (i, key) in keys.iter().enumerate() {
+        let input = egui::RawInput {
+            events: key
+                .map(|key| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |u| ui(u.ctx(), i, *key == Some(Key::Enter)));
+        out.textures_delta.clear();
+    }
+}
+
+/// Enter on an existing file never overwrites it, unless Tab went to Overwrite; folders are merged.
+#[test]
+fn enter_on_a_conflict_loses_nothing() {
+    let answer = |is_dir: bool, keys: &[Option<Key>], enabled: bool| {
+        let c = conflict(is_dir);
+        let (mut name, mut all, mut got) = (c.suggested.clone(), false, None);
+        frames(keys, |ctx, i, _| {
+            let first = i == 0;
+            let (d, _) =
+                dialogs::ask_conflict(ctx, &c, &mut name, &mut all, first, enabled, enabled);
+            got = got.take().or(d);
+        });
+        got.map(|d| match d {
+            Decision::Overwrite => "overwrite",
+            Decision::Skip => "skip",
+            Decision::Newer => "newer",
+            Decision::Rename(_) => "rename",
+        })
+    };
+    let (n, tab, enter) = (None, Some(Key::Tab), Some(Key::Enter));
+    assert_eq!(answer(false, &[n, n, enter], true), Some("skip"));
+    assert_eq!(answer(true, &[n, n, enter], true), Some("overwrite"));
+    assert_eq!(answer(false, &[n, n, tab, enter], true), Some("newer"));
+    // Skip, Overwrite if newer, Rename to, the name field
+    assert_eq!(
+        answer(false, &[n, n, tab, tab, tab, enter], true),
+        Some("rename")
+    );
+    assert_eq!(
+        answer(false, &[n, n, enter], false),
+        None,
+        "another dialog is open"
+    );
+}
+
+/// F5 / F6 style dialogs: Enter confirms from the text field and also when nothing has the focus.
+#[test]
+fn enter_presses_the_default_button() {
+    for focus in [true, false] {
+        let (mut text, mut pressed) = (String::from("/dst"), 0);
+        frames(&[None, None, Some(Key::Enter), None], |ctx, i, enter| {
+            egui::Window::new("Copy").show(ctx, |ui| {
+                let r = ui.text_edit_singleline(&mut text);
+                if focus && i == 0 {
+                    r.request_focus();
+                }
+                pressed += dialogs::default_pressed(ui, true, "OK", enter) as u32;
+                assert!(!dialogs::default_pressed(ui, false, "Disabled", enter));
+            });
+        });
+        assert_eq!(pressed, 1, "focus in the field: {focus}");
+    }
+}
+
+#[test]
+fn enter_applies_the_multi_rename() {
+    let d = tmp("mren_enter");
+    std::fs::write(d.join("a.txt"), "a").unwrap();
+    let mut t = loaded(&d);
+    at(&mut t, "a.txt");
+    let mut w = multiren::RenameWin::new(d.clone(), t.rename_items());
+    let mut applied = 0;
+    let keys = [None, None, Some(Key::Enter), None, Some(Key::Enter)];
+    frames(&keys, |ctx, i, enter| {
+        if i == 3 {
+            assert_eq!(applied, 0, "nothing to rename yet");
+            w.set_name_mask("b");
+        }
+        applied += matches!(w.show(ctx, 14.0, enter), multiren::Outcome::Apply(_)) as u32;
+    });
+    assert_eq!(applied, 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Find files opens ready to search: the first Enter starts it, the next one goes to the file found.
+#[test]
+fn enter_searches_and_then_goes_to_the_file() {
+    let d = tmp("search_enter");
+    std::fs::write(d.join("a.txt"), "a").unwrap();
+    let mut w = search::SearchWin::new(&d, true);
+    let mut went = None;
+    let enter = Some(Key::Enter);
+    frames(&[None, None, enter, None, None, enter], |ctx, i, enter| {
+        if i == 3 {
+            std::thread::sleep(Duration::from_millis(500)); // the search runs on its own thread
+        }
+        if let search::Outcome::GoTo(p) = w.show(ctx, 14.0, enter) {
+            went = Some(p);
+        }
+    });
+    assert_eq!(went, Some(d.join("a.txt")));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// While a dialog is open, Tab never reaches the main window and clicks beside the dialog do nothing.
+#[test]
+fn dialogs_keep_focus_and_clicks() {
+    let d = tmp("hold");
+    std::fs::write(d.join("a.txt"), "a").unwrap();
+    let file = d.join("a.txt");
+    for which in [
+        "none", "delete", "props", "checksum", "rename", "search", "conflict",
+    ] {
+        let mut t = loaded(&d);
+        at(&mut t, "a.txt");
+        let mut props = props::PropsWin::open(vec![file.clone()]).unwrap();
+        let mut sums = checksum::ChecksumWin::create(d.clone(), vec![file.clone()]).unwrap();
+        let mut ren = multiren::RenameWin::new(d.clone(), t.rename_items());
+        let mut find = search::SearchWin::new(&d, true);
+        let pal = theme::Pal::from(&Theme::default().colors);
+        let c = conflict(false);
+        let (mut name, mut all) = (String::from("y"), false);
+        let ctx = egui::Context::default();
+        let (mut clicked, mut behind) = (0, false);
+        std::thread::sleep(Duration::from_millis(100)); // the checksum is made on its own thread
+        for i in 0..50 {
+            let pos = egui::pos2(20.0, 20.0);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let event = match i {
+                0..=2 => None,
+                3 | 6 => Some(Event::PointerMoved(pos)),
+                4 | 7 => Some(button(true)), // twice: a click must not lift the backdrop over the dialog
+                5 | 8 => Some(button(false)),
+                _ => Some(Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }),
+            };
+            let size = egui::vec2(1600.0, 1000.0);
+            let input = egui::RawInput {
+                events: event.into_iter().collect(),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let r = ui.add_sized([200.0, 60.0], egui::Button::new("main window"));
+                clicked += r.clicked() as u32;
+                behind |= r.has_focus();
+                let cx = ui.ctx();
+                match which {
+                    "none" => {}
+                    "delete" => drop(dialogs::ask_delete(cx, "Delete", "Delete it?", false)),
+                    "props" => drop(props.show(cx, false)),
+                    "checksum" => drop(sums.show(cx, &pal, false)),
+                    "rename" => drop(ren.show(cx, 14.0, false)),
+                    "search" => drop(find.show(cx, 14.0, false)),
+                    _ => drop(dialogs::ask_conflict(
+                        cx,
+                        &c,
+                        &mut name,
+                        &mut all,
+                        i == 0,
+                        true,
+                        true,
+                    )),
+                }
+            });
+            out.textures_delta.clear();
+            if i == 2 && which != "none" {
+                assert!(ctx.memory(|m| m.focused().is_some()), "{which}: no focus");
+            }
+        }
+        let open = which != "none";
+        assert_eq!(
+            (clicked, behind),
+            (if open { 0 } else { 2 }, !open),
+            "{which}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A refused search puts the focus back into the field to correct.
+#[test]
+fn a_bad_search_folder_can_be_corrected_at_once() {
+    let mut w = search::SearchWin::new(Path::new("/no/such/folder"), true);
+    let mut focused = false;
+    frames(
+        &[None, None, Some(Key::Enter), None, None],
+        |ctx, i, enter| {
+            w.show(ctx, 14.0, enter);
+            if i == 4 {
+                focused = ctx.memory(|m| m.focused().is_some());
+            }
+        },
+    );
+    assert!(focused);
+}
+
+fn conflict(is_dir: bool) -> ops::Conflict {
+    ops::Conflict {
+        src: "/a/x".into(),
+        dst: "/b/x".into(),
+        src_size: 1,
+        dst_size: 2,
+        src_mtime: None,
+        dst_mtime: None,
+        is_dir,
+        suggested: "x (2)".into(),
+        problem: None,
+    }
 }

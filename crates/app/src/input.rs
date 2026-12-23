@@ -67,6 +67,11 @@ impl App {
                     self.action(Action::Open);
                     return;
                 }
+                // the operations window's default button is Close
+                if self.ops_window && !m.alt {
+                    self.ops_window = false;
+                    return;
+                }
             }
             Key::Space if typing => return,
             _ => {}

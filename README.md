@@ -135,7 +135,7 @@ archive) opens any of them as an archive. The format is recognised by the file's
   file name (no `/`, not empty, `.` or `..`, at most 255 bytes). Nothing is ever replaced without your answer, even if a file
   appears while an operation runs.
 - **Properties** (`Alt+Enter`): info and permissions (chmod) for one or many items, tri-state checkboxes for mixed selections, octal entry, optional recursion.
-- **Find files** (`Alt+F7`): name mask, text inside (binary files skipped), size range, subfolders, hidden. Double-click / Enter goes to the file, F3 views it.
+- **Find files** (`Alt+F7`): name mask, text inside (binary files skipped), size range, subfolders, hidden. Enter starts the search, then goes to the selected file (as does a double-click), F3 views it.
 - **Multi-rename** (`Ctrl+M`): `[N] [N2-5] [N3,2] [E] [C] [Y][M][D][h][m][s]`, find & replace, case, counter; live preview, collision checks, safe swaps.
 
 - **Checksums** (`Ctrl+Shift+H`, Commands menu, right-click menu): MD5 / SHA-1 / SHA-256 / SHA-512 of the selected files (folders recursively), computed in the
@@ -143,7 +143,7 @@ archive) opens any of them as an archive. The format is recognised by the file's
 - **Links** (`Ctrl+Shift+F5` symbolic, Commands menu for hard links): creates a link to the file under the cursor; the target path is pre-filled with the other panel's folder.
 
 ## Copy / move queue
-- **F5 / F6** then **Start** (Enter) runs the operation right away; **Add to queue** (button or **F2** in the dialog, also for delete) puts it in the queue.
+- **F5 / F6** then **OK** (Enter) runs the operation right away; **Add to queue** (button or **F2** in the dialog, also for delete) puts it in the queue.
   Queued operations run one after another, in order; operations started with Start run in parallel.
 - Operations never block the window: a progress strip under the panels shows the current one (progress, speed, time left, Pause / Cancel).
   `Ctrl+Shift+Q` or **Queue...** opens the **Operations** window: pause/resume, cancel, **Start now**, move up/down, and **Hold queue**

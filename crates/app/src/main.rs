@@ -711,10 +711,10 @@ impl App {
         }
     }
 
-    fn show_tool_windows(&mut self, ctx: &egui::Context) {
+    fn show_tool_windows(&mut self, ctx: &egui::Context, enter: bool) {
         let size = self.theme.font.size;
         if let Some(mut w) = self.props.take() {
-            match w.show(ctx) {
+            match w.show(ctx, enter) {
                 props::Outcome::None => self.props = Some(w),
                 props::Outcome::Close => {}
                 props::Outcome::Apply {
@@ -736,7 +736,7 @@ impl App {
             }
         }
         if let Some(mut w) = self.checksum.take() {
-            match w.show(ctx, &self.pal) {
+            match w.show(ctx, &self.pal, enter) {
                 checksum::Result_::Keep => self.checksum = Some(w),
                 checksum::Result_::Close => {}
                 checksum::Result_::Message(m) => {
@@ -746,7 +746,7 @@ impl App {
             }
         }
         if let Some(mut w) = self.search.take() {
-            match w.show(ctx, size) {
+            match w.show(ctx, size, enter) {
                 search::Outcome::None => self.search = Some(w),
                 search::Outcome::Close => {}
                 search::Outcome::GoTo(p) => self.reveal(&p),
@@ -759,7 +759,7 @@ impl App {
             }
         }
         if let Some(mut w) = self.rename.take() {
-            match w.show(ctx, size) {
+            match w.show(ctx, size, enter) {
                 multiren::Outcome::None => self.rename = Some(w),
                 multiren::Outcome::Close => {}
                 multiren::Outcome::Apply(pairs) => {
@@ -960,12 +960,30 @@ impl eframe::App for App {
         // All keyboard handling is ours. egui's own focus navigation (Tab/arrows) would otherwise focus hidden
         // widgets (menu buttons, column headers) and make Enter "click" them.
         let conflict_open = self.queue.jobs.iter().any(|j| j.waiting_for_user());
-        let editing = conflict_open
-            || self.path_edit.is_some()
-            || self.checksum.is_some()
+        let tool_open = self.checksum.is_some()
             || self.props.is_some()
             || self.search.is_some()
             || self.rename.is_some();
+        let editing = conflict_open || self.path_edit.is_some() || tool_open;
+        // One press of Enter answers one dialog: the one that was open when it was pressed. A dialog that this
+        // very press opens (or uncovers) must not take it too, and holding the key down answers nothing more.
+        let enter = ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                !matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Enter,
+                        repeat: true,
+                        ..
+                    }
+                )
+            });
+            i.key_pressed(Key::Enter)
+        });
+        let modal_open = self.modal.is_some();
+        let modal_enter = enter && modal_open;
+        let tool_enter = enter && !modal_open && tool_open;
+        let conflict_keys = conflict_open && !modal_open && !tool_open && self.path_edit.is_none();
         if self.modal.is_none() && !editing {
             ctx.memory_mut(|m| m.stop_text_input());
         }
@@ -1132,10 +1150,11 @@ impl eframe::App for App {
             }
         }
         self.show_context_menu(&ctx);
-        self.show_pending_conflict(&ctx);
+        // the topmost dialog comes last: see `hold`
         self.show_ops_window(&ctx);
-        self.show_modal(&ctx);
-        self.show_tool_windows(&ctx);
+        self.show_tool_windows(&ctx, tool_enter);
+        self.show_pending_conflict(&ctx, conflict_keys);
+        self.show_modal(&ctx, modal_enter);
         let (pal, size) = (&self.pal, self.theme.font.size);
         self.viewers.retain_mut(|v| !v.show(&ctx, pal, size));
     }
