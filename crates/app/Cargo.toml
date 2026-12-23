@@ -1,6 +1,6 @@
 [package]
 name = "wincom"
-version = "0.0.16"
+version = "0.0.17"
 edition = "2021"
 
 [dependencies]
@@ -10,6 +10,9 @@ dirs = "7"
 egui-phosphor = { version = "0.15", default-features = false, features = ["regular"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# drag and drop; same versions winit uses
+raw-window-handle = "0.6"
+x11rb = "0.13"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 
@@ -20,7 +23,9 @@ tray-icon = "0.28"
 # same versions eframe uses: the winit builder hook (no default menu) and the Dock activation policy
 winit = { version = "0.30", default-features = false }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSGraphicsContext", "NSImage", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "NSURL"] }
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 zip = { version = "9.9", default-features = false }

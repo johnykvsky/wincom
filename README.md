@@ -69,6 +69,8 @@ owner:group, exact size and modification time. Turn it off with `"status_bar": f
 
 ## Mouse and hidden gestures
 - **Right-click a file**: Open, Open with, View, Edit, Copy/Cut/Paste/Move/Rename/Delete, New folder, Copy path, Checksums, Properties.
+- **Drag files** to the other panel, onto a folder (or `..`), to the desktop or another application, or from them into a
+  panel: see [Drag and drop](#drag-and-drop).
 - **Right-click a column header**: choose columns, exact sizes, reset widths. **Double-click a header border**: reset that column.
 - **Drag the gap between the panels**: resize them; **double-click it**: back to 50/50.
 - **Click a header title**: sort (click again to reverse). **Toolbar** (under the menu): icon buttons
@@ -79,6 +81,17 @@ owner:group, exact size and modification time. Turn it off with `"status_bar": f
 - **Click the path bar** or press F2 on `..` / Ctrl+L: edit the path. **Click a tab**: switch; `Ctrl+T` / `Ctrl+W` open / close tabs.
 - **Progress strip** (while copying): Pause / Cancel, or *Queue...* for the full operations list.
 - **Tray icon**: click = show / hide the window, right-click = menu (Show wincom, Quit).
+
+## Drag and drop
+Dragging a selected entry takes the whole selection, dragging any other entry takes only that one. `Esc` cancels.
+- **Into a panel** (from the other panel, the desktop or another application): the files go to the panel's folder, or to
+  the folder under the pointer; the target is outlined. A small menu asks **Copy here / Move here**; hold `Ctrl` (copy) or
+  `Shift` (move) while dropping to skip it. It then runs as a normal operation, with the usual questions about existing files.
+- **Out of wincom**: the receiving application decides what to do with the files. wincom offers a copy, or a move while
+  `Shift` is held. On macOS, Finder chooses as usual (move on the same disk, copy to another; `Option` / `Cmd` change it).
+- Entries inside an archive cannot be dragged (extract them with F5), and nothing can be dropped into one.
+- **Wayland**: only dragging between the panels works. For other applications, X11 (also a Cinnamon, XFCE or KDE X11
+  session) or macOS is needed.
 
 ## Viewer (F3)
 Opens in its own window; reads the file on demand, so any size opens instantly. Text only: no image/audio/video preview.

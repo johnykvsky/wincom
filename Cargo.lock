@@ -4176,7 +4176,7 @@ dependencies = [
 
 [[package]]
 name = "wincom"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "chrono",
  "dirs",
@@ -4186,15 +4186,18 @@ dependencies = [
  "ksni",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
  "tray-icon",
  "wincom-core",
  "winit",
+ "x11rb",
  "zip",
 ]
 
 [[package]]
 name = "wincom-core"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "bzip2",
  "chrono",

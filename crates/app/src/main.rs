@@ -3,6 +3,7 @@ mod archive_ui;
 mod checksum;
 mod cli;
 mod dialogs;
+mod dnd;
 mod dock;
 mod input;
 mod ipc;
@@ -97,6 +98,7 @@ struct App {
     /// left panel's share of the width
     split: f32,
     ctx_menu: Option<CtxMenu>,
+    dnd: dnd::Dnd,
     desktop_apps: Option<Vec<wincom_core::openwith::App>>,
     last_watch_reload: Instant,
     /// the user really wants to exit (as opposed to pressing the window's close button)
@@ -261,6 +263,7 @@ impl App {
                 tabs,
                 active,
                 view: view.clone(),
+                rect: egui::Rect::NOTHING,
             }
         };
         theme::apply(&cc.egui_ctx, &theme);
@@ -306,6 +309,7 @@ impl App {
             conflict_all: false,
             conflict_name: String::new(),
             ctx_menu: None,
+            dnd: dnd::Dnd::new(cc),
             desktop_apps: None,
             ipc_rx: None,
             info: None,
@@ -1091,6 +1095,7 @@ impl eframe::App for App {
                     self.split = 0.5;
                 }
                 for (i, rect) in [left, right].into_iter().enumerate() {
+                    self.panels[i].rect = rect;
                     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                     events[i] = panel::draw(
                         &mut cui,
@@ -1116,6 +1121,11 @@ impl eframe::App for App {
             if e.activate {
                 self.active = i;
                 self.quick = None;
+            }
+            if let Some(row) = e.drag {
+                if !modal_open && !editing {
+                    self.start_drag(i, row);
+                }
             }
             if let Some((row, pos)) = e.context {
                 self.open_ctx_menu(i, row, pos);
@@ -1149,6 +1159,7 @@ impl eframe::App for App {
                 }
             }
         }
+        self.drag_and_drop(&ctx, modal_open || conflict_open || tool_open);
         self.show_context_menu(&ctx);
         // the topmost dialog comes last: see `hold`
         self.show_ops_window(&ctx);
@@ -1157,6 +1168,10 @@ impl eframe::App for App {
         self.show_modal(&ctx, modal_enter);
         let (pal, size) = (&self.pal, self.theme.font.size);
         self.viewers.retain_mut(|v| !v.show(&ctx, pal, size));
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.dnd.fix_input(raw);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

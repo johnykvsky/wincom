@@ -684,3 +684,32 @@ fn conflict(is_dir: bool) -> ops::Conflict {
         problem: None,
     }
 }
+
+#[test]
+fn dragging_takes_the_selection_only_from_a_selected_entry() {
+    let d = tmp("drag");
+    for n in ["a", "b", "c"] {
+        std::fs::write(d.join(n), n).unwrap();
+    }
+    let mut t = loaded(&d);
+    t.selected.insert("a".into());
+    t.selected.insert("c".into());
+    let row = |t: &panel::Tab, n: &str| t.entries.iter().position(|e| e.name == n).unwrap();
+    assert_eq!(t.drag_sources(row(&t, "c")), [d.join("a"), d.join("c")]);
+    assert_eq!(t.drag_sources(row(&t, "b")), [d.join("b")]);
+    assert!(t.entries[0].is_parent);
+    assert!(t.drag_sources(0).is_empty(), "`..` cannot be dragged");
+    assert!(t.drag_sources(99).is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_drop_leaves_out_what_is_already_there() {
+    let p = |l: &[&str]| l.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let to = |l: &[&str], d: &str| dnd::to_transfer(&p(l), Path::new(d));
+    assert_eq!(to(&["/a/x", "/b/y"], "/b"), p(&["/a/x"]));
+    assert!(to(&["/b/y"], "/b").is_empty(), "same folder");
+    assert!(to(&["/b/d", "/a/x"], "/b/d").is_empty(), "onto itself");
+    assert!(to(&["/b/d"], "/b/d/sub").is_empty(), "into itself");
+    assert_eq!(to(&["/b/d"], "/b/dd"), p(&["/b/d"]));
+}

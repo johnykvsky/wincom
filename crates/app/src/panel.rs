@@ -68,6 +68,8 @@ pub struct Tab {
     pub offset: f32,
     pub view_h: f32,
     row_h: f32,
+    /// where the rows are in the window, set while drawing
+    list_rect: Rect,
     pub page_rows: usize,
     /// background folder-size calculations, by entry name
     pub size_jobs: HashMap<String, Arc<SizeJob>>,
@@ -148,6 +150,7 @@ impl Tab {
             offset: 0.0,
             view_h: 400.0,
             row_h: 20.0,
+            list_rect: Rect::NOTHING,
             page_rows: 20,
             size_jobs: HashMap::new(),
             loading: None,
@@ -182,6 +185,28 @@ impl Tab {
                 .filter_map(|e| self.loc.entry_path(e))
                 .collect()
         }
+    }
+
+    /// What dragging entry `row` with the mouse takes along: the selection if the entry is part of it, else only
+    /// the entry (never `..`).
+    pub fn drag_sources(&self, row: usize) -> Vec<PathBuf> {
+        match self.entries.get(row) {
+            Some(e) if self.selected.contains(&e.name) => self.sources(),
+            Some(e) if !e.is_parent => self.loc.entry_path(e).into_iter().collect(),
+            _ => vec![],
+        }
+    }
+
+    /// The entry drawn at `pos` in the window, and its row.
+    pub fn entry_at(&self, pos: egui::Pos2) -> Option<(&Entry, Rect)> {
+        let r = self.list_rect;
+        if !r.contains(pos) {
+            return None;
+        }
+        let i = ((pos.y - r.top() + self.offset) / self.row_h) as usize;
+        let top = r.top() + i as f32 * self.row_h - self.offset;
+        let row = Rect::from_min_size(egui::pos2(r.left(), top), Vec2::new(r.width(), self.row_h));
+        Some((self.entries.get(i)?, row.intersect(r)))
     }
 
     /// Inside an archive: the archive and the index nodes of the selection (or of the entry under the cursor).
@@ -579,6 +604,8 @@ pub struct Panel {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub view: PanelView,
+    /// where the panel is in the window, set while drawing
+    pub rect: Rect,
 }
 impl Panel {
     pub fn sort(&self) -> Sort {
@@ -605,6 +632,8 @@ pub struct PanelEvent {
     pub path_cancel: bool,
     /// right click on a row: its index and the screen position
     pub context: Option<(usize, egui::Pos2)>,
+    /// a row is being dragged away: its index
+    pub drag: Option<usize>,
 }
 
 fn fmt_size(n: u64, full: bool) -> String {
@@ -1195,6 +1224,7 @@ fn list(
     }
     let (mut clicked, mut dbl, mut ctrl_click) = (None, None, None);
     let mut context: Option<(usize, egui::Pos2)> = None;
+    let mut drag = None;
     // the top of the list, unless the cursor row is drawn (it then sets its own place)
     tab.menu_anchor = Some(ui.cursor().left_top() + Vec2::new(row_h * 2.0, row_h));
     let out = egui::Frame::new().fill(pal.list_bg).show(ui, |ui| {
@@ -1203,8 +1233,10 @@ fn list(
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for i in range {
                 let e = &tab.entries[i];
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), row_h),
+                    Sense::click_and_drag(),
+                );
                 let mut fg = pal.text;
                 if i == tab.cursor {
                     tab.menu_anchor = Some(rect.left_bottom() + Vec2::new(row_h * 2.0, 0.0));
@@ -1280,6 +1312,9 @@ fn list(
                         clicked = Some(i)
                     }
                 }
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    drag = Some(i);
+                }
                 if resp.double_clicked() {
                     dbl = Some(i);
                 }
@@ -1293,6 +1328,7 @@ fn list(
     tab.offset = so.state.clamped_offset().y;
     tab.view_h = so.inner_rect.height();
     tab.row_h = row_h;
+    tab.list_rect = so.inner_rect;
     tab.page_rows = ((tab.view_h / row_h) as usize).max(1);
     if let Some(i) = clicked {
         tab.cursor = i;
@@ -1308,6 +1344,11 @@ fn list(
         tab.cursor = i;
         ev.activate = true;
         ev.context = Some((i, pos));
+    }
+    if let Some(i) = drag {
+        tab.cursor = i;
+        ev.activate = true;
+        ev.drag = Some(i);
     }
     if let Some(i) = dbl {
         tab.cursor = i;
