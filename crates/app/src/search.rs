@@ -95,7 +95,7 @@ impl SearchWin {
             s.cancel.store(true, Relaxed);
         }
     }
-    fn running(&self) -> bool {
+    pub fn running(&self) -> bool {
         self.state.as_ref().is_some_and(|s| !s.done.load(Relaxed))
     }
 

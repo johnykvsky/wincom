@@ -75,11 +75,15 @@ impl ChecksumWin {
             .is_some_and(|(_, e)| Algo::from_ext(e).is_some())
     }
 
+    pub fn running(&self) -> bool {
+        !self.job.finished.load(Relaxed)
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, pal: &Pal, enter: bool) -> Result_ {
         let esc = !self.fresh && ctx.input(|i| i.key_pressed(Key::Escape));
         self.fresh = false;
         let mut out = Result_::Keep;
-        let finished = self.job.finished.load(Relaxed);
+        let finished = !self.running();
         if !finished {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }

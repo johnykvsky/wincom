@@ -23,6 +23,15 @@ fn at(t: &mut panel::Tab, name: &str) {
     t.cursor = t.entries.iter().position(|e| e.name == name).unwrap();
 }
 
+/// Waits for a background job, however slow the machine is; panics if it never ends.
+fn wait_while(running: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while running() {
+        assert!(Instant::now() < deadline, "background job did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn sources_are_the_selection_or_else_the_cursor() {
     let d = tmp("src");
@@ -549,7 +558,7 @@ fn enter_searches_and_then_goes_to_the_file() {
     let enter = Some(Key::Enter);
     frames(&[None, None, enter, None, None, enter], |ctx, i, enter| {
         if i == 3 {
-            std::thread::sleep(Duration::from_millis(500)); // the search runs on its own thread
+            wait_while(|| w.running()); // the search runs on its own thread
         }
         if let search::Outcome::GoTo(p) = w.show(ctx, 14.0, enter) {
             went = Some(p);
@@ -579,7 +588,7 @@ fn dialogs_keep_focus_and_clicks() {
         let (mut name, mut all) = (String::from("y"), false);
         let ctx = egui::Context::default();
         let (mut clicked, mut behind) = (0, false);
-        std::thread::sleep(Duration::from_millis(100)); // the checksum is made on its own thread
+        wait_while(|| sums.running()); // the checksum is made on its own thread
         for i in 0..50 {
             let pos = egui::pos2(20.0, 20.0);
             let button = |pressed| Event::PointerButton {
