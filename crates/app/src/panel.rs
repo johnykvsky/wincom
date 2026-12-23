@@ -81,7 +81,7 @@ pub struct Tab {
     stale: bool,
     /// the archive this tab shows (kept while it shows it: the archive cache never drops it meanwhile)
     pub archive: Option<Arc<wincom_core::archive::Archive>>,
-    /// folders visited before / after (Alt+Left / Alt+Right), with the entry the cursor was on
+    /// folders visited before / after (Ctrl+Shift+E / Ctrl+Shift+W), with the entry the cursor was on
     back: Vec<(Location, String)>,
     forward: Vec<(Location, String)>,
     /// where a menu opened from the keyboard (Shift+F10) appears: below the cursor row, set while drawing

@@ -336,7 +336,7 @@ fn extract_picks_the_selected_archive_entries() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Alt+Left / Alt+Right: back and forward through the folders a tab showed, with the cursor where it was.
+/// Ctrl+Shift+E / Ctrl+Shift+W: back and forward through the folders a tab showed, with the cursor where it was.
 #[test]
 fn folder_history_goes_back_and_forward() {
     let d = tmp("hist");

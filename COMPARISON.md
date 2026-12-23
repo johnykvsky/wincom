@@ -54,7 +54,7 @@ These exist in Double Commander, Total Commander or both and are missing from wi
 - Built-in text editor.
 - Windows and macOS support.
 - Translations.
-- Hotlist editor in the GUI. Folder history is only back / forward (Alt+Left / Alt+Right), with no list to pick from.
+- Hotlist editor in the GUI. Folder history is only back / forward (Ctrl+Shift+E / Ctrl+Shift+W), with no list to pick from.
 - Copying files through the clipboard to or from other applications (`Ctrl+C` / `Ctrl+X` / `Ctrl+V` work within wincom) and drag and drop with other applications.
 - Verify-after-copy.
 

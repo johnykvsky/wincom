@@ -50,7 +50,7 @@ pub enum Action {
     ExtractArchive,
     Parent,
     Root,
-    /// back / forward in the tab's folder history (Alt+Left / Alt+Right)
+    /// back / forward in the tab's folder history (Ctrl+Shift+E / Ctrl+Shift+W)
     HistoryBack,
     HistoryForward,
     /// show the folder under the cursor (or the current folder) in the left / right panel (Ctrl+Left / Ctrl+Right)

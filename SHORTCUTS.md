@@ -54,7 +54,7 @@ settings, or bind `pack` to another key.
 | Backspace, Ctrl+PgUp | Parent folder | `parent` |
 | Ctrl+\ | Root folder | `root` |
 | Ctrl+Home | Home folder | `home_dir` |
-| Alt+Left / Alt+Right | Back / forward in the tab's folder history | `history_back`, `history_forward` |
+| Ctrl+Shift+E / Ctrl+Shift+W | Back / forward in the tab's folder history | `history_back`, `history_forward` |
 | Ctrl+Left / Ctrl+Right | Show the folder under the cursor (on a file: the current folder) in the left / right panel | `open_in_left`, `open_in_right` |
 | Ctrl+Up | Open the folder under the cursor in a new tab in this panel | `open_in_new_tab` |
 | Ctrl+Shift+Up | Open the folder under the cursor in a new tab in the other panel | `open_in_other_new_tab` |
@@ -70,6 +70,7 @@ settings, or bind `pack` to another key.
 |---|---|---|
 | Ctrl+T | New tab | `new_tab` |
 | Ctrl+W | Close tab | `close_tab` |
+| Alt+Left / Alt+Right | Previous (left) / next (right) tab | `prev_tab`, `next_tab` |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab | `next_tab`, `prev_tab` |
 
 ## Selection
