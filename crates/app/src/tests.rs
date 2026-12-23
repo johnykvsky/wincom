@@ -713,3 +713,60 @@ fn a_drop_leaves_out_what_is_already_there() {
     assert!(to(&["/b/d"], "/b/d/sub").is_empty(), "into itself");
     assert_eq!(to(&["/b/d"], "/b/dd"), p(&["/b/d"]));
 }
+
+/// A click anywhere in a panel makes it the active one, also below the last file; the rows still get theirs.
+#[test]
+fn clicking_empty_space_activates_the_panel() {
+    let d = tmp("empty_click");
+    std::fs::write(d.join("a"), "").unwrap();
+    let click = |row: f32, button: egui::PointerButton| {
+        let ctx = egui::Context::default();
+        let theme = wincom_core::config::Theme::default();
+        let pal = theme::Pal::from(&theme.colors);
+        let mut p = Panel {
+            tabs: vec![loaded(&d)],
+            active: 0,
+            view: Default::default(),
+            rect: egui::Rect::NOTHING,
+        };
+        p.tab().cursor = 0;
+        let (mut activated, mut context) = (false, None);
+        for frame in 0..5 {
+            let pos = p.tabs[0].list_rect.min + egui::vec2(50.0, row * 20.0);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let events = match frame {
+                2 => vec![Event::PointerMoved(pos)],
+                3 => vec![button(true)],
+                4 => vec![button(false)],
+                _ => vec![],
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 500.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let ev = panel::draw(ui, &mut p, &pal, false, 1, 12.0, 20.0, None, None);
+                activated |= ev.activate;
+                context = context.or(ev.context.map(|c| c.0));
+            });
+            out.textures_delta.clear();
+        }
+        (activated, p.tab().cursor, context)
+    };
+    use egui::PointerButton::{Primary, Secondary};
+    // rows: "..", "a", then nothing
+    assert_eq!(click(1.5, Primary), (true, 1, None), "on a row");
+    assert_eq!(click(1.5, Secondary), (true, 1, Some(1)), "on a row");
+    assert_eq!(click(6.5, Primary), (true, 0, None), "below the rows");
+    assert_eq!(click(6.5, Secondary), (true, 0, None), "below the rows");
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -69,7 +69,7 @@ pub struct Tab {
     pub view_h: f32,
     row_h: f32,
     /// where the rows are in the window, set while drawing
-    list_rect: Rect,
+    pub list_rect: Rect,
     pub page_rows: usize,
     /// background folder-size calculations, by entry name
     pub size_jobs: HashMap<String, Arc<SizeJob>>,
@@ -889,7 +889,10 @@ fn space_bar(ui: &mut egui::Ui, c: &DrawCtx, space: Option<(u64, u64)>, ev: &mut
 fn tab_bar(ui: &mut egui::Ui, c: &DrawCtx, panel: &Panel, ev: &mut PanelEvent) {
     let pal = c.pal;
     let th = (c.row_h * 0.95).round();
-    let (trect, _) = c.strip(ui, th, Sense::hover());
+    let (trect, tresp) = c.strip(ui, th, Sense::click());
+    if tresp.clicked() {
+        ev.activate = true;
+    }
     let mut x = trect.left() + 4.0;
     for (i, t) in panel.tabs.iter().enumerate() {
         let sel = i == panel.active;
@@ -1098,10 +1101,8 @@ fn header(
         ui.painter_at(r)
             .text(egui::pos2(x, r.center().y), al, label, c.font.clone(), col);
         if resp.clicked() {
-            if let Some(k) = key {
-                ev.sort = Some(*k);
-                ev.activate = true;
-            }
+            ev.activate = true;
+            ev.sort = *key;
         }
         resp.context_menu(|ui| {
             ui.label("Columns");
@@ -1229,6 +1230,13 @@ fn list(
     tab.menu_anchor = Some(ui.cursor().left_top() + Vec2::new(row_h * 2.0, row_h));
     let out = egui::Frame::new().fill(pal.list_bg).show(ui, |ui| {
         ui.set_min_height(list_h);
+        // the empty space below the rows; registered first, so that the rows are on top of it
+        let area = Rect::from_min_size(ui.cursor().min, Vec2::new(c.width, list_h));
+        let id = ui.make_persistent_id(("list_bg", c.idx));
+        let empty = ui.interact(area, id, Sense::click());
+        if empty.clicked() || empty.secondary_clicked() {
+            ev.activate = true;
+        }
         sa.show_rows(ui, row_h, n, |ui, range| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for i in range {
