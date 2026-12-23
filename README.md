@@ -1,6 +1,13 @@
-Welcome to wincom, your wingman, commander on your commands
-
 # wincom
+
+[![CI](https://github.com/johnykvsky/wincom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/johnykvsky/wincom/actions/workflows/ci.yml)
+![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjohnykvsky%2Fwincom%2Fmain%2Fcrates%2Fapp%2FCargo.toml&query=%24.package.version&prefix=v&label=version&color=brightgreen)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)
+![Language](https://img.shields.io/badge/language-Rust-orange)
+![GUI](https://img.shields.io/badge/GUI-egui%20%2F%20eframe-blue)
+
+Welcome to wincom, your wingman, commander on your commands
 
 Fast, simple two-panel file manager in Rust (egui). Inspired by Total Commander / Double Commander.
 
