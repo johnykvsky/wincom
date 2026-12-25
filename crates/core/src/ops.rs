@@ -404,7 +404,7 @@ fn same_file(src: &Path, dst: &Path) -> bool {
 
 const PART_PREFIX: &str = ".wincom_part_";
 
-/// What identifies this computer: its machine id, or its name where there is none (macOS). Not both: the name
+/// What identifies this computer: its machine id, or its name where there is none. Not both: the name
 /// may change with the network, and leftovers written under the old one would never be cleaned up.
 fn host_key(machine: Vec<u8>, name: Vec<u8>) -> Vec<u8> {
     if machine.trim_ascii().is_empty() {
@@ -575,6 +575,13 @@ fn run(kind: OpKind, sources: &[PathBuf], dest: Option<&Path>, p: &Progress) {
                     ));
                     continue;
                 }
+                // a folder that does not exist yet is created, for files as well as for folders
+                if fs::symlink_metadata(src).is_ok() {
+                    if let Some(Err(e)) = target.parent().map(fs::create_dir_all) {
+                        p.err(format!("{}: {e}", target.display()));
+                        continue;
+                    }
+                }
                 let mut walk = Walk::default();
                 if kind == OpKind::Move {
                     move_one(src, &target, Some(size), p, &mut walk)
@@ -614,20 +621,8 @@ fn run(kind: OpKind, sources: &[PathBuf], dest: Option<&Path>, p: &Progress) {
 }
 
 /// Moves one file or folder to the desktop's trash.
-#[cfg(not(target_os = "macos"))]
 fn trash_one(p: &Path) -> Result<(), trash::Error> {
     trash::delete(p)
-}
-
-/// macOS: through `NSFileManager`, not the crate's default of scripting Finder - that asks the user to let
-/// wincom control Finder (and Trash fails if they say no) and plays Finder's sound. The cost: Finder offers
-/// no "Put Back" for these items (they are in the Trash as usual and can be dragged out).
-#[cfg(target_os = "macos")]
-fn trash_one(p: &Path) -> Result<(), trash::Error> {
-    use trash::macos::{DeleteMethod, TrashContextExtMacos};
-    let mut ctx = trash::TrashContext::default();
-    ctx.set_delete_method(DeleteMethod::NsFileManager);
-    ctx.delete(p)
 }
 
 /// Deletes `top` permanently. Keeps going after errors (reporting each), never follows symlinks and never
@@ -1079,7 +1074,6 @@ pub(crate) fn resolve_existing(
 }
 
 /// Extended attributes (incl. ACLs and file capabilities), best effort: filesystems without them just skip.
-#[cfg(target_os = "linux")]
 fn copy_xattrs(src: &Path, dst: &Path) {
     use std::os::unix::ffi::OsStrExt;
     let (Ok(s), Ok(d)) = (
@@ -1116,79 +1110,6 @@ fn copy_xattrs(src: &Path, dst: &Path) {
         }
         unsafe {
             libc::lsetxattr(d.as_ptr(), n.as_ptr(), v.as_ptr().cast(), vlen as usize, 0);
-        }
-    }
-}
-
-/// macOS has no `l*xattr` calls: the `*xattr` ones follow symlinks unless `XATTR_NOFOLLOW` is passed.
-#[cfg(target_os = "macos")]
-fn copy_xattrs(src: &Path, dst: &Path) {
-    use std::os::unix::ffi::OsStrExt;
-    let (Ok(s), Ok(d)) = (
-        std::ffi::CString::new(src.as_os_str().as_bytes()),
-        std::ffi::CString::new(dst.as_os_str().as_bytes()),
-    ) else {
-        return;
-    };
-    let len = unsafe { libc::listxattr(s.as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW) };
-    if len <= 0 {
-        return;
-    }
-    let mut names = vec![0u8; len as usize];
-    let len = unsafe {
-        libc::listxattr(
-            s.as_ptr(),
-            names.as_mut_ptr().cast(),
-            names.len(),
-            libc::XATTR_NOFOLLOW,
-        )
-    };
-    if len <= 0 {
-        return;
-    }
-    for name in names[..len as usize]
-        .split(|&b| b == 0)
-        .filter(|n| !n.is_empty())
-    {
-        let Ok(n) = std::ffi::CString::new(name) else {
-            continue;
-        };
-        let vlen = unsafe {
-            libc::getxattr(
-                s.as_ptr(),
-                n.as_ptr(),
-                std::ptr::null_mut(),
-                0,
-                0,
-                libc::XATTR_NOFOLLOW,
-            )
-        };
-        if vlen < 0 {
-            continue;
-        }
-        let mut v = vec![0u8; vlen as usize];
-        let vlen = unsafe {
-            libc::getxattr(
-                s.as_ptr(),
-                n.as_ptr(),
-                v.as_mut_ptr().cast(),
-                v.len(),
-                0,
-                libc::XATTR_NOFOLLOW,
-            )
-        };
-        if vlen < 0 {
-            continue;
-        }
-        unsafe {
-            libc::setxattr(
-                d.as_ptr(),
-                n.as_ptr(),
-                v.as_ptr().cast(),
-                vlen as usize,
-                0,
-                libc::XATTR_NOFOLLOW,
-            );
         }
     }
 }
@@ -1276,6 +1197,34 @@ mod tests {
         fs::write(d.join("src/a.txt"), "hello").unwrap();
         fs::write(d.join("src/sub/b.txt"), "world").unwrap();
         fs::create_dir_all(d.join("dst")).unwrap();
+    }
+
+    #[test]
+    fn missing_target_folders_are_created() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let d = tmp("newdirs");
+            setup(&d);
+            let go = |from: &str, to: &str| {
+                let p = spawn(kind, vec![d.join(from)], Some(d.join(to)), Policy::Skip);
+                wait(&p);
+                let errors = p.errors.lock().unwrap().clone();
+                errors
+            };
+            assert!(go("src/a.txt", "x/y/a.txt").is_empty(), "{kind:?} a file");
+            assert_eq!(fs::read_to_string(d.join("x/y/a.txt")).unwrap(), "hello");
+            assert!(go("src/sub", "v/w/sub").is_empty(), "{kind:?} a folder");
+            assert_eq!(
+                fs::read_to_string(d.join("v/w/sub/b.txt")).unwrap(),
+                "world"
+            );
+            assert_eq!(d.join("src/sub").exists(), kind == OpKind::Copy);
+            assert!(!go("src/gone", "q/r/gone").is_empty());
+            assert!(
+                !d.join("q").exists(),
+                "nothing is created for a missing source"
+            );
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 
     #[test]
@@ -2081,14 +2030,7 @@ mod tests {
         let d = tmp("xattr");
         setup(&d);
         let c = std::ffi::CString::new(d.join("src/a.txt").as_os_str().as_bytes()).unwrap();
-        #[cfg(target_os = "macos")]
-        let name = c"com.wincom.test";
-        #[cfg(not(target_os = "macos"))]
         let name = c"user.wincom";
-        #[cfg(target_os = "macos")]
-        let r =
-            unsafe { libc::setxattr(c.as_ptr(), name.as_ptr(), b"42".as_ptr().cast(), 2, 0, 0) };
-        #[cfg(not(target_os = "macos"))]
         let r = unsafe { libc::setxattr(c.as_ptr(), name.as_ptr(), b"42".as_ptr().cast(), 2, 0) };
         if r != 0 {
             return; // this filesystem has no user xattrs
@@ -2102,18 +2044,6 @@ mod tests {
         wait(&p);
         let t = std::ffi::CString::new(d.join("dst/a.txt").as_os_str().as_bytes()).unwrap();
         let mut v = [0u8; 8];
-        #[cfg(target_os = "macos")]
-        let n = unsafe {
-            libc::getxattr(
-                t.as_ptr(),
-                name.as_ptr(),
-                v.as_mut_ptr().cast(),
-                v.len(),
-                0,
-                0,
-            )
-        };
-        #[cfg(not(target_os = "macos"))]
         let n =
             unsafe { libc::getxattr(t.as_ptr(), name.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
         assert_eq!(&v[..n.max(0) as usize], b"42");
@@ -2211,8 +2141,6 @@ mod tests {
 
     /// Trash goes to the freedesktop trash (pointed at a temporary one here) and keeps the data.
     /// Runs in a child process: changing the environment while other test threads read it is unsafe.
-    /// macOS uses the Finder trash (`~/.Trash`), which a test must not touch, so it is Linux-only.
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn trash_moves_into_the_trash_folder() {
         let d = std::env::temp_dir().join(format!("wincom_t_trash_{}", std::process::id()));

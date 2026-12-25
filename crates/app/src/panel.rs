@@ -754,7 +754,7 @@ impl DrawCtx<'_> {
         let fill = if current {
             self.pal.cursor_bg
         } else if resp.hovered() {
-            self.pal.row_alt
+            self.pal.hover()
         } else {
             self.pal.path_inactive_bg
         };
@@ -904,7 +904,7 @@ fn tab_bar(ui: &mut egui::Ui, c: &DrawCtx, panel: &Panel, ev: &mut PanelEvent) {
         let fill = if sel {
             pal.list_bg
         } else if resp.hovered() {
-            pal.row_alt
+            pal.hover()
         } else {
             pal.path_inactive_bg
         };
@@ -1257,6 +1257,10 @@ fn list(
                     fg = ct;
                 } else if i % 2 == 1 {
                     ui.painter().rect_filled(rect, 0.0, pal.row_alt);
+                }
+                if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, 0.0, crate::theme::row_hover(pal.text));
                 }
                 if tab.selected.contains(&e.name) {
                     fg = if c.active {

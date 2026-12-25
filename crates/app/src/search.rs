@@ -1,5 +1,6 @@
 //! Find files dialog (Alt+F7).
 use crate::dialogs::{default_button, default_pressed, hold};
+use crate::theme;
 use eframe::egui::{self, Align2, Key, Sense, Vec2};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -272,6 +273,10 @@ impl SearchWin {
                         if i == self.sel {
                             ui.painter()
                                 .rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
+                        }
+                        if resp.hovered() {
+                            let tint = theme::row_hover(ui.visuals().text_color());
+                            ui.painter().rect_filled(rect, 2.0, tint);
                         }
                         let rel = p.strip_prefix(&root).unwrap_or(p).display().to_string();
                         ui.painter_at(rect).text(

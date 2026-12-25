@@ -1,6 +1,6 @@
 [package]
 name = "wincom"
-version = "0.0.18"
+version = "0.0.19"
 edition = "2021"
 
 [dependencies]
@@ -14,18 +14,10 @@ egui-phosphor = { version = "0.15", default-features = false, features = ["regul
 raw-window-handle = "0.6"
 x11rb = "0.13"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }
-ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
-fontdb = "0.24"
-tray-icon = { version = "0.29", default-features = false }
-# same versions eframe uses: the winit builder hook (no default menu) and the Dock activation policy
-winit = { version = "0.30", default-features = false }
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSGraphicsContext", "NSImage", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "NSURL"] }
-raw-window-handle = "0.6"
+# the tray icon, and the desktop's light / dark setting
+zbus = { version = "6.8", default-features = false, features = ["default-rt", "service"] }
+# same version eframe uses: to ask for X11, where a window can hide in the tray
+winit = { version = "0.30", default-features = false, features = ["x11"] }
 
 [dev-dependencies]
 zip = { version = "9.9", default-features = false }

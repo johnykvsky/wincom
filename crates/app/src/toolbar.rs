@@ -88,6 +88,7 @@ fn look(a: Action) -> (Option<&'static str>, &'static str) {
         InvertSelection => (ph::SWAP, "Invert selection"),
         ThemeLight => (ph::SUN, "Light theme"),
         ThemeDark => (ph::MOON, "Dark theme"),
+        ThemeAuto => (ph::CIRCLE_HALF, "Theme of the desktop"),
         About => (ph::QUESTION, "About"),
         Quit => (ph::SIGN_OUT, "Exit"),
         _ => return (None, keys::action_name(a)),
@@ -108,7 +109,9 @@ impl App {
             .filter(|j| matches!(j.state, JobState::Running | JobState::Queued))
             .count();
         ui.horizontal(|ui| {
-            ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+            // The padding is part of the button's background under the mouse, so it replaces most of the gap.
+            ui.spacing_mut().button_padding = egui::vec2(4.0, 3.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
             for name in &self.cfg.toolbar {
                 match parse(name) {
                     None => {}
@@ -132,7 +135,7 @@ impl App {
                     Some(Item::Action(a)) => {
                         let (icon, title) = look(a);
                         let tip = match self.keymap.by_action.get(&a) {
-                            Some(k) => format!("{title}   ({})", keys::display_combo(k)),
+                            Some(k) => format!("{title}   ({})", k),
                             None => title.to_string(),
                         };
                         let text = match icon {
@@ -140,7 +143,7 @@ impl App {
                             None => egui::RichText::new(title),
                         };
                         let r = ui
-                            .add(egui::Button::new(text).frame(false))
+                            .add(egui::Button::new(text).frame_when_inactive(false))
                             .on_hover_text(tip);
                         if a == Action::Operations && busy > 0 {
                             badge(ui, r.rect, busy, &self.pal);

@@ -710,7 +710,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// Made by GNU tar itself (skipped where `tar` is another one, as on macOS).
+    /// Made by GNU tar itself (skipped where `tar` is another one).
     #[test]
     fn sparse_files_are_extracted_or_reported() {
         let d = tmp("x_sparse");

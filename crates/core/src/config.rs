@@ -3,11 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Default command that opens a file or folder with the desktop's default application.
-pub const OPEN_CMD: &str = if cfg!(target_os = "macos") {
-    "open"
-} else {
-    "xdg-open"
-};
+pub const OPEN_CMD: &str = "xdg-open";
 
 pub const DARK_THEME: &str = include_str!("../../../themes/dark.json");
 pub const LIGHT_THEME: &str = include_str!("../../../themes/light.json");
@@ -167,12 +163,6 @@ pub fn default_keys() -> BTreeMap<String, String> {
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
-    #[cfg(target_os = "macos")]
-    let m = {
-        let mut m = m;
-        m.insert("Ctrl+Q".into(), "quit".into());
-        m
-    };
     m
 }
 
@@ -272,35 +262,42 @@ impl Config {
     }
 
     /// Sets one boolean key in config.json by editing the text in place, so comments-free hand edits
-    /// (key order, unbound keys, formatting) are preserved.
-    pub fn set_bool(key: &str, val: bool) {
+    /// (key order, unbound keys, formatting) are preserved. The error says why it could not be saved.
+    pub fn set_bool(key: &str, val: bool) -> Result<(), String> {
         Self::set_bool_at(&config_dir().join("config.json"), key, val)
     }
 
     /// [`Config::set_bool`] for a given file.
-    pub fn set_bool_at(path: &Path, key: &str, val: bool) {
-        Self::set_value_at(path, key, &val.to_string())
+    pub fn set_bool_at(path: &Path, key: &str, val: bool) -> Result<(), String> {
+        Self::set_value_at(path, key, val.into())
     }
 
     /// Sets one string key in config.json, like [`Config::set_bool`].
-    pub fn set_string(key: &str, val: &str) {
-        Self::set_string_at(&config_dir().join("config.json"), key, val)
+    pub fn set_string(key: &str, val: &str) -> Result<(), String> {
+        Self::set_value_at(&config_dir().join("config.json"), key, val.into())
     }
 
-    /// [`Config::set_string`] for a given file.
-    pub fn set_string_at(path: &Path, key: &str, val: &str) {
-        Self::set_value_at(path, key, &serde_json::Value::from(val).to_string())
-    }
-
-    fn set_value_at(path: &Path, key: &str, json: &str) {
+    fn set_value_at(path: &Path, key: &str, val: serde_json::Value) -> Result<(), String> {
+        let fail = |e: String| format!("{}: {e}", path.display());
         // a file that cannot be read now (permissions, I/O error) must not be replaced by a one-key file
         let txt = match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+            Err(e) => return Err(fail(e.to_string())),
         };
-        if let Some(new) = set_value_text(&txt, key, json) {
-            let _ = crate::fsx::write_atomic(path, new.as_bytes());
+        let mut want: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&txt).map_err(|e| fail(e.to_string()))?;
+        let new = set_value_text(&txt, key, &val.to_string());
+        // the edit works on the text: make sure that it changed this key and nothing else
+        want.insert(key.into(), val);
+        match new {
+            Some(new)
+                if serde_json::from_str(&new)
+                    .is_ok_and(|v: serde_json::Map<String, serde_json::Value>| v == want) =>
+            {
+                crate::fsx::write_atomic(path, new.as_bytes()).map_err(|e| fail(e.to_string()))
+            }
+            _ => Err(fail(format!("cannot set \"{key}\"; please edit the file"))),
         }
     }
 
@@ -441,6 +438,26 @@ pub struct State {
     pub views: [PanelView; 2],
     /// left panel's share of the width (0.2..0.8)
     pub split: f32,
+    pub window: WindowSize,
+}
+
+/// Size of the main window, for the next start. Its position is left to the desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowSize {
+    /// when not maximized
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+impl Default for WindowSize {
+    fn default() -> Self {
+        WindowSize {
+            width: 1500.0,
+            height: 900.0,
+            maximized: false,
+        }
+    }
 }
 
 /// Per-panel view settings, remembered in state.json.
@@ -477,27 +494,45 @@ impl Default for State {
             active_panel: 0,
             views: [PanelView::default(), PanelView::default()],
             split: 0.5,
+            window: WindowSize::default(),
         }
     }
 }
 impl State {
-    pub fn load() -> State {
-        std::fs::read_to_string(config_dir().join("state.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    pub fn path() -> PathBuf {
+        config_dir().join("state.json")
     }
-    pub fn save(&self) {
-        let _ = crate::fsx::write_atomic(
-            &config_dir().join("state.json"),
-            serde_json::to_string_pretty(self).unwrap().as_bytes(),
-        );
-    }
-}
 
-/// Returns `txt` with the boolean `key` set to `val` (replaced in place, or inserted at the top).
-pub fn set_bool_text(txt: &str, key: &str, val: bool) -> Option<String> {
-    set_value_text(txt, key, &val.to_string())
+    /// The saved session. A file that cannot be used is kept as `state.json.broken` and reported: it would be
+    /// overwritten soon.
+    pub fn load_from(path: &Path) -> (State, Option<String>) {
+        let problem = match std::fs::read_to_string(path) {
+            Ok(s) => match serde_json::from_str(&s) {
+                Ok(state) => return (state, None),
+                Err(e) => e.to_string(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (State::default(), None),
+            Err(e) => e.to_string(),
+        };
+        let kept = path.with_file_name("state.json.broken");
+        let kept = match std::fs::rename(path, &kept) {
+            Ok(()) => format!("The old file was kept as {}.", kept.display()),
+            Err(e) => format!("The old file could not be kept: {e}"),
+        };
+        (
+            State::default(),
+            Some(format!(
+                "state.json: {problem}\nOpen tabs and columns start anew. {kept}"
+            )),
+        )
+    }
+
+    pub fn save_to(&self, path: &Path) {
+        let text = serde_json::to_string_pretty(self).unwrap();
+        if let Err(e) = crate::fsx::write_atomic(path, text.as_bytes()) {
+            eprintln!("wincom: cannot save {}: {e}", path.display());
+        }
+    }
 }
 
 /// Length of the JSON scalar (string, bool, number, null) at the start of `s`.
@@ -555,14 +590,14 @@ mod tests {
     #[test]
     fn set_bool_in_place() {
         let t = "{\n  \"theme\": \"dark\",\n  \"show_hidden\": false,\n  \"x\": 1\n}";
-        let r = set_bool_text(t, "show_hidden", true).unwrap();
+        let r = set_value_text(t, "show_hidden", "true").unwrap();
         assert_eq!(
             r,
             "{\n  \"theme\": \"dark\",\n  \"show_hidden\":  true,\n  \"x\": 1\n}"
                 .replace(":  true", ": true")
         );
         assert!(serde_json::from_str::<serde_json::Value>(&r).is_ok());
-        let r2 = set_bool_text("{\n  \"a\": 1\n}", "show_hidden", true).unwrap();
+        let r2 = set_value_text("{\n  \"a\": 1\n}", "show_hidden", "true").unwrap();
         assert!(
             serde_json::from_str::<serde_json::Value>(&r2).unwrap()["show_hidden"]
                 .as_bool()
@@ -634,13 +669,52 @@ mod tests {
         let (_, w) = Config::load_from(&p);
         assert!(w.is_some());
         assert!(Config::reload_from(&p).is_err());
-        Config::set_bool_at(&p, "show_hidden", false);
+        assert!(Config::set_bool_at(&p, "show_hidden", false).is_err());
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
             std::fs::read_to_string(&p).unwrap(),
             "{ \"show_hidden\": true, \"theme\": \"light\" }",
             "not replaced by a one-key file"
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_setting_is_never_written_into_another_key() {
+        let d = tmp("wrongkey");
+        let p = d.join("config.json");
+        let text = r#"{ "hotlist": ["theme"], "keys": { "F2": "rename" }, "theme": "dark" }"#;
+        std::fs::write(&p, text).unwrap();
+        assert!(Config::set_value_at(&p, "theme", "light".into()).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        std::fs::remove_file(&p).unwrap();
+        Config::set_value_at(&p, "theme", "light".into()).unwrap();
+        assert_eq!(Config::reload_from(&p).unwrap().theme, "light");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_broken_state_is_kept_and_reported() {
+        let d = tmp("state");
+        let p = d.join("state.json");
+        assert_eq!(
+            State::load_from(&p),
+            (State::default(), None),
+            "first start"
+        );
+        std::fs::write(&p, "{ \"left\": [\"/x\"], oops").unwrap();
+        let (st, problem) = State::load_from(&p);
+        assert_eq!(st, State::default());
+        assert!(problem.unwrap().contains("state.json.broken"));
+        let kept = std::fs::read_to_string(d.join("state.json.broken")).unwrap();
+        assert!(kept.contains("oops"));
+        let mut st = State::default();
+        st.window.maximized = true;
+        st.save_to(&p);
+        assert_eq!(State::load_from(&p), (st, None));
+        // written by a version without "window"
+        std::fs::write(&p, "{ \"left\": [\"/x\"] }").unwrap();
+        assert_eq!(State::load_from(&p).0.window, WindowSize::default());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -653,7 +727,7 @@ mod tests {
             "{\n  \"hotlist\": [\"/x\"],\n  \"show_hidden\": false\n}",
         )
         .unwrap();
-        Config::set_bool_at(&p, "show_hidden", true);
+        Config::set_bool_at(&p, "show_hidden", true).unwrap();
         let c = Config::reload_from(&p).unwrap();
         assert!(c.show_hidden);
         assert_eq!(c.hotlist, ["/x"]);

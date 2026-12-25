@@ -1,12 +1,12 @@
 # Settings
 
-wincom keeps its settings in `~/.config/wincom/` on Linux (`$XDG_CONFIG_HOME/wincom` if that is set), and in `~/Library/Application Support/wincom/` on macOS.
+wincom keeps its settings in `~/.config/wincom/` (`$XDG_CONFIG_HOME/wincom` if that is set).
 
 | File | What it holds |
 |---|---|
 | `config.json` | Your settings: every option below. Edit it by hand. |
 | `themes/*.json` | Colors and fonts. `dark.json` and `light.json` are written on first run. |
-| `state.json` | Open tabs, last folders, columns, sorting and splitter position. wincom manages it and saves it while running and on exit, so don't edit it. |
+| `state.json` | Open tabs, last folders, columns, sorting, splitter position and window size. wincom manages it and saves it while running and on exit, so don't edit it. If it can't be read, it is kept as `state.json.broken` and wincom starts with a fresh one. |
 
 ## Editing and applying
 
@@ -26,7 +26,7 @@ reported and the defaults are used for that session. The broken file is never ov
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `theme` | string | `"dark"` | Theme name: the file `themes/<name>.json` in the config folder. `dark` and `light` are built in; add your own file and put its name here. Also switchable from the Show menu. |
+| `theme` | string | `"dark"` | Theme name: the file `themes/<name>.json` in the config folder. `dark` and `light` are built in, and `auto` uses one of these two, like the desktop, and follows it when it changes; add your own file and put its name here. Also switchable from the Show menu. |
 | `show_hidden` | bool | `false` | Show dotfiles. Also Ctrl+. and the Show menu. |
 | `status_bar` | bool | `true` | The info line under the panels: name, type, permissions, owner:group, exact size and modification time of the file under the cursor. Also the Show menu. |
 | `toolbar` | list of strings | see below | The icon bar under the menu, left to right. Each item is an action name (as in `keys`), `"drives"` for the drives menu or `"\|"` for a separator. `[]` hides the toolbar. Unknown names are reported at startup and left out. |
@@ -58,8 +58,8 @@ Default `buttons`: `F3 View` (`view`), `F4 Edit` (`edit`), `F5 Copy` (`copy`), `
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `internal_viewer` | bool | `true` | F3 opens the built-in text/hex viewer. Set `false` to make F3 run `viewer` instead. |
-| `viewer` | string | `"xdg-open"` (macOS: `"open"`) | The external viewer. Alt+F3 always uses it. F3 uses it only when `internal_viewer` is `false`. |
-| `editor` | string | `"xdg-open"` (macOS: `"open"`) | The editor for F4, for Shift+F4 (new file) and for Settings -> Edit settings. |
+| `viewer` | string | `"xdg-open"` | The external viewer. Alt+F3 always uses it. F3 uses it only when `internal_viewer` is `false`. |
+| `editor` | string | `"xdg-open"` | The editor for F4, for Shift+F4 (new file) and for Settings -> Edit settings. |
 | `terminal_open` | list of strings | `[]` | The command (argv) that opens a terminal in a folder (F9, Ctrl+Shift+T, Tools -> Open terminal here). `{dir}` is replaced by the folder. `[]` autodetects a terminal. |
 | `terminal_run` | list of strings | `[]` | The command (argv) that runs a command line in a terminal. "Open with" uses it for applications whose `.desktop` entry has `Terminal=true`. `{cmd}` is replaced by the command line and `{dir}` by the folder. `[]` autodetects. |
 
@@ -78,8 +78,7 @@ How `viewer` and `editor` are run:
 ```
 
 Terminal autodetection tries, in order: `kitty`, `alacritty`, `konsole`, `gnome-terminal`, `xfce4-terminal`, `foot`, `wezterm`,
-`xterm` (macOS: `kitty`, `alacritty`, `wezterm`, `ghostty`, `xterm`, falling back to `Terminal.app`). Example for ghostty on Linux,
-where it isn't detected automatically:
+`xterm`. Example for ghostty, where it isn't detected automatically:
 
 ```json
 "terminal_open": ["ghostty", "--working-directory={dir}"],
@@ -90,7 +89,7 @@ where it isn't detected automatically:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `keys` | object | see [SHORTCUTS.md](SHORTCUTS.md) | Key combo -> action name, for example `"Ctrl+F5": "sort_date"`. On macOS `Ctrl+` means `Cmd+` (`⌘`). Your entries are merged over the defaults, so list only the keys you change. An empty string unbinds a default key: `"Alt+F4": ""`. |
+| `keys` | object | see [SHORTCUTS.md](SHORTCUTS.md) | Key combo -> action name, for example `"Ctrl+F5": "sort_date"`. Your entries are merged over the defaults, so list only the keys you change. An empty string unbinds a default key: `"Alt+F4": ""`. |
 
 All default keys and every action name are listed in [SHORTCUTS.md](SHORTCUTS.md).
 

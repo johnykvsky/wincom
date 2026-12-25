@@ -26,7 +26,7 @@ impl App {
         let item = |ui: &mut egui::Ui, pick: &mut Option<Action>, label: &str, a: Action| {
             let mut b = egui::Button::new(label);
             if let Some(k) = km.get(&a) {
-                b = b.shortcut_text(keys::display_combo(k));
+                b = b.shortcut_text(k);
             }
             if ui.add(b).clicked() {
                 *pick = Some(a);
@@ -122,6 +122,7 @@ impl App {
                 ui.separator();
                 item(ui, &mut pick, "Dark theme", Action::ThemeDark);
                 item(ui, &mut pick, "Light theme", Action::ThemeLight);
+                item(ui, &mut pick, "Theme of the desktop", Action::ThemeAuto);
             });
             ui.menu_button("Go", |ui| {
                 item(ui, &mut pick, "Back", Action::HistoryBack);
@@ -236,9 +237,9 @@ impl App {
                     ui.set_min_width(190.0);
                     ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
                     let mut item = |ui: &mut egui::Ui, label: &str, a: Action| {
-                        let mut b = egui::Button::new(label).frame(false);
+                        let mut b = egui::Button::new(label).frame_when_inactive(false);
                         if let Some(k) = km.get(&a) {
-                            b = b.shortcut_text(keys::display_combo(k));
+                            b = b.shortcut_text(k);
                         }
                         if ui.add_sized([ui.available_width(), 0.0], b).clicked() {
                             pick = Some(a);
@@ -254,7 +255,9 @@ impl App {
                         if ui
                             .add_sized(
                                 [ui.available_width(), 0.0],
-                                egui::Button::new(label).frame(false).shortcut_text(" "),
+                                egui::Button::new(label)
+                                    .frame_when_inactive(false)
+                                    .shortcut_text(" "),
                             )
                             .clicked()
                         {
@@ -274,7 +277,10 @@ impl App {
                                     ui.weak("(no applications found)");
                                 }
                                 for a in apps {
-                                    if ui.add(egui::Button::new(&a.name).frame(false)).clicked() {
+                                    if ui
+                                        .add(egui::Button::new(&a.name).frame_when_inactive(false))
+                                        .clicked()
+                                    {
                                         launch = Some(a.clone());
                                     }
                                 }
@@ -299,7 +305,7 @@ impl App {
                         .add_sized(
                             [ui.available_width(), 0.0],
                             egui::Button::new("Copy path")
-                                .frame(false)
+                                .frame_when_inactive(false)
                                 .shortcut_text(" "),
                         )
                         .clicked()

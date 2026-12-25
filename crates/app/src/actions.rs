@@ -156,12 +156,12 @@ impl App {
             }
             Action::ToggleStatusBar => {
                 self.cfg.status_bar = !self.cfg.status_bar;
-                Config::set_bool("status_bar", self.cfg.status_bar);
+                self.check_saved(Config::set_bool("status_bar", self.cfg.status_bar));
             }
             Action::ToggleHidden => {
                 self.cfg.show_hidden = !self.cfg.show_hidden;
-                Config::set_bool("show_hidden", self.cfg.show_hidden);
-                self.reload_all()
+                self.reload_all();
+                self.check_saved(Config::set_bool("show_hidden", self.cfg.show_hidden));
             }
             Action::NewTab => {
                 let l = self.loc();
@@ -272,6 +272,7 @@ impl App {
             }
             Action::ThemeLight => self.set_theme("light"),
             Action::ThemeDark => self.set_theme("dark"),
+            Action::ThemeAuto => self.set_theme(system_theme::AUTO),
             Action::About => self.modal = Some(Modal::About),
             Action::View | Action::ViewExternal | Action::Edit => {
                 let tool = if a != Action::Edit {
@@ -635,13 +636,15 @@ impl App {
         };
         let (keymap, mut warn) = Keymap::new(&cfg.keys);
         warn.extend(toolbar::check(&cfg));
-        let (t, tw) = Theme::load(&cfg.theme);
+        let name = self.system.resolve(&cfg.theme, &self.egui_ctx);
+        let (t, tw) = Theme::load(name);
         let theme_ok = tw.is_none();
         warn.extend(tw);
         let hidden_changed = cfg.show_hidden != self.cfg.show_hidden;
         if theme_ok {
             self.pal = theme::Pal::from(&t.colors);
             self.theme = t;
+            self.theme_name = name.into();
             self.theme_dirty = true;
         }
         self.cfg = cfg;
@@ -657,16 +660,49 @@ impl App {
     }
 
     pub(super) fn set_theme(&mut self, name: &str) {
+        if self.show_theme(name) {
+            self.cfg.theme = name.into();
+            self.check_saved(Config::set_string("theme", name));
+        }
+    }
+
+    /// Loads the theme `name` ("auto" = the desktop's) and uses it from the next frame on. False (and a
+    /// message) when it cannot be loaded.
+    fn show_theme(&mut self, name: &str) -> bool {
+        let name = self.system.resolve(name, &self.egui_ctx);
         let (t, w) = Theme::load(name);
         if let Some(w) = w {
             self.msg("Theme", w);
-            return;
+            return false;
         }
-        self.cfg.theme = name.into();
-        Config::set_string("theme", name);
         self.pal = theme::Pal::from(&t.colors);
         self.theme = t;
+        self.theme_name = name.into();
         self.theme_dirty = true;
+        true
+    }
+
+    /// With the theme "auto": follows the desktop when it switches between light and dark.
+    pub(super) fn follow_desktop_theme(&mut self) {
+        if self.cfg.theme != system_theme::AUTO {
+            return;
+        }
+        let name = self.system.resolve(&self.cfg.theme, &self.egui_ctx);
+        if name != self.theme_name {
+            let name = name.to_string();
+            // also when it cannot be loaded: say so once, not on every frame
+            self.theme_name = name.clone();
+            self.show_theme(&name);
+        }
+    }
+
+    fn check_saved(&mut self, saved: Result<(), String>) {
+        if let Err(e) = saved {
+            self.msg(
+                "Settings",
+                format!("The change is not saved and ends with this session.\n\n{e}"),
+            );
+        }
     }
 
     pub(super) fn apply_mask(&mut self, select: bool, mask: &str) {

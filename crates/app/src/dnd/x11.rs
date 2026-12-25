@@ -201,10 +201,6 @@ impl Native {
         let p = x.pointer().ok()?;
         x.translate(self.main, p.root_x, p.root_y)
     }
-
-    pub fn take_released(&self) -> bool {
-        false
-    }
 }
 
 // ---- drops from other applications ----

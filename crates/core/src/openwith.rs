@@ -1,8 +1,6 @@
 //! "Open with...": applications for a file.
-//! Linux: `.desktop` files that handle the file's MIME type (via `xdg-mime`).
-//! macOS: `.app` bundles from the standard application folders, launched with `open -a`.
+//! `.desktop` files that handle the file's MIME type (via `xdg-mime`).
 use std::path::Path;
-#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -14,7 +12,6 @@ pub struct App {
     pub mimes: Vec<String>,
 }
 
-#[cfg(target_os = "linux")]
 fn app_dirs() -> Vec<PathBuf> {
     let mut v = vec![dirs::data_dir().unwrap_or_default().join("applications")];
     let xdg =
@@ -66,7 +63,6 @@ pub fn parse_desktop(id: &str, text: &str) -> Option<App> {
 }
 
 /// All visible applications that declare MIME types (user dir first, so it overrides system ones).
-#[cfg(target_os = "linux")]
 pub fn all_apps() -> Vec<App> {
     let mut out: Vec<App> = vec![];
     for d in app_dirs() {
@@ -91,55 +87,6 @@ pub fn all_apps() -> Vec<App> {
     out
 }
 
-/// Quotes a path for the `.desktop`-style `Exec` parser in [`split_args`].
-#[cfg(target_os = "macos")]
-fn quote_exec(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-#[cfg(target_os = "macos")]
-fn scan_bundles(dir: &Path, depth: usize, out: &mut Vec<App>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for de in rd.flatten() {
-        let p = de.path();
-        let name = de.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || !p.is_dir() {
-            continue;
-        }
-        if name.ends_with(".app") {
-            let label = name.trim_end_matches(".app").to_string();
-            if out.iter().any(|a| a.name == label) {
-                continue;
-            }
-            out.push(App {
-                id: p.display().to_string(),
-                name: label,
-                exec: format!("open -a {} %f", quote_exec(&p.display().to_string())),
-                terminal: false,
-                mimes: vec![],
-            });
-        } else if depth > 0 {
-            scan_bundles(&p, depth - 1, out);
-        }
-    }
-}
-
-/// All `.app` bundles in `~/Applications`, `/Applications` and `/System/Applications`.
-#[cfg(target_os = "macos")]
-pub fn all_apps() -> Vec<App> {
-    let mut out: Vec<App> = vec![];
-    if let Some(h) = dirs::home_dir() {
-        scan_bundles(&h.join("Applications"), 2, &mut out);
-    }
-    scan_bundles(Path::new("/Applications"), 2, &mut out);
-    scan_bundles(Path::new("/System/Applications"), 2, &mut out);
-    out.sort_by_key(|a| a.name.to_lowercase());
-    out
-}
-
-#[cfg(target_os = "linux")]
 pub fn mime_of(path: &Path) -> Option<String> {
     let o = std::process::Command::new("xdg-mime")
         .args(["query", "filetype"])
@@ -154,13 +101,6 @@ pub fn mime_of(path: &Path) -> Option<String> {
     }
 }
 
-/// macOS: the "Open with" menu lists all applications, so no MIME lookup is needed.
-#[cfg(target_os = "macos")]
-pub fn mime_of(_path: &Path) -> Option<String> {
-    Some(String::new())
-}
-
-#[cfg(target_os = "linux")]
 pub fn default_app_id(mime: &str) -> Option<String> {
     let o = std::process::Command::new("xdg-mime")
         .args(["query", "default", mime])
@@ -174,22 +114,15 @@ pub fn default_app_id(mime: &str) -> Option<String> {
     }
 }
 
-/// macOS: no per-MIME default lookup; apps are listed alphabetically.
-#[cfg(target_os = "macos")]
-pub fn default_app_id(_mime: &str) -> Option<String> {
-    None
-}
-
 /// Apps able to open `mime` (text/* files also match text/plain handlers); the default app first, then by name.
 pub fn apps_for(all: &[App], mime: &str, default_id: Option<&str>) -> Vec<App> {
     let text = mime.starts_with("text/") || mime.ends_with("+xml") || mime.ends_with("json");
     let mut v: Vec<App> = all
         .iter()
         .filter(|a| {
-            a.mimes.is_empty() // macOS bundles: no declared MIME list
-                || a.mimes
-                    .iter()
-                    .any(|m| m == mime || (text && m == "text/plain"))
+            a.mimes
+                .iter()
+                .any(|m| m == mime || (text && m == "text/plain"))
         })
         .cloned()
         .collect();

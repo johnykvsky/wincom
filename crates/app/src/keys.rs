@@ -92,6 +92,7 @@ pub enum Action {
     SettingsFolder,
     ThemeLight,
     ThemeDark,
+    ThemeAuto,
     About,
 }
 
@@ -172,6 +173,7 @@ const NAMES: &[(&str, Action)] = &[
     ("settings_folder", Action::SettingsFolder),
     ("theme_light", Action::ThemeLight),
     ("theme_dark", Action::ThemeDark),
+    ("theme_auto", Action::ThemeAuto),
     ("about", Action::About),
 ];
 
@@ -218,27 +220,6 @@ fn unknown_action_msg(key: &str, action: &str) -> String {
     )
 }
 
-/// Shortcut text shown in menus and tooltips: `Ctrl+F5` on Linux, `⌘⇧F5` on macOS.
-pub fn display_combo(k: &str) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        let mut out = String::new();
-        for p in k.split('+') {
-            match p.trim().to_ascii_lowercase().as_str() {
-                "ctrl" | "cmd" | "command" => out.push('\u{2318}'),
-                "shift" => out.push('\u{21e7}'),
-                "alt" | "option" => out.push('\u{2325}'),
-                _ => out.push_str(p.trim()),
-            }
-        }
-        out
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        k.to_string()
-    }
-}
-
 fn normalize(s: &str) -> String {
     s.split('+')
         .map(|p| p.trim().to_lowercase())
@@ -247,8 +228,6 @@ fn normalize(s: &str) -> String {
 }
 
 /// Builds the lower-cased combo string, e.g. `ctrl+shift+f5`, in the order ctrl, alt, shift.
-/// Uses egui's `command` modifier, which is Ctrl on Linux/Windows and Cmd on macOS, so the
-/// canonical `ctrl+...` names in config.json and SHORTCUTS.md mean the platform's primary modifier.
 pub fn combo(key: Key, m: &Modifiers) -> String {
     let mut s = String::new();
     if m.command {

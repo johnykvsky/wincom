@@ -18,7 +18,6 @@ pub fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
-#[cfg(target_os = "linux")]
 fn rename_noreplace_native(from: &Path, to: &Path) -> io::Result<()> {
     let (a, b) = (cstr(from)?, cstr(to)?);
     // a raw syscall: the libc wrapper is missing on musl
@@ -32,18 +31,6 @@ fn rename_noreplace_native(from: &Path, to: &Path) -> io::Result<()> {
             libc::RENAME_NOREPLACE,
         )
     };
-    if r == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// macOS has no `renameat2`: `renamex_np(RENAME_EXCL)` is the atomic no-replace rename.
-#[cfg(target_os = "macos")]
-fn rename_noreplace_native(from: &Path, to: &Path) -> io::Result<()> {
-    let (a, b) = (cstr(from)?, cstr(to)?);
-    let r = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
     if r == 0 {
         Ok(())
     } else {
@@ -165,7 +152,6 @@ pub fn case_insensitive_with(dir: &Path, sample: &str) -> Option<bool> {
 const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
 
 /// Filesystem type magic of the filesystem holding `p` (`statfs.f_type` on Linux).
-#[cfg(target_os = "linux")]
 pub fn fs_type(p: &Path) -> Option<i64> {
     let c = cstr(p).ok()?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -173,26 +159,6 @@ pub fn fs_type(p: &Path) -> Option<i64> {
         return None;
     }
     Some(st.f_type as i64)
-}
-
-/// On macOS `statfs.f_type` is not a filesystem magic: the type is the name in `f_fstypename`.
-/// FAT volumes (`msdos`) map to [`MSDOS_SUPER_MAGIC`]; anything else to a stable hash of the name.
-#[cfg(target_os = "macos")]
-pub fn fs_type(p: &Path) -> Option<i64> {
-    let c = cstr(p).ok()?;
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
-        return None;
-    }
-    let name = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_bytes();
-    if name == b"msdos" {
-        return Some(MSDOS_SUPER_MAGIC);
-    }
-    let mut h: i64 = 0;
-    for &b in name {
-        h = h.wrapping_mul(31).wrapping_add(b as i64);
-    }
-    Some(h)
 }
 
 /// Largest file the filesystem holding `dir` can store, when it has a small limit (FAT: 4 GiB - 1).
@@ -377,7 +343,6 @@ mod tests {
     fn case_probe_matches_the_filesystem() {
         let d = tmp("ci");
         std::fs::write(d.join("abc"), "").unwrap();
-        // Linux /tmp is usually case-sensitive; macOS APFS is usually case-insensitive
         let insensitive = d.join("ABC").exists();
         assert_eq!(case_insensitive_with(&d, "abc"), Some(insensitive));
         assert_eq!(case_insensitive_with(&d, "123"), None);

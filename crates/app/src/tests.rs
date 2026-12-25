@@ -1,6 +1,5 @@
 //! Tests of the app-side logic that decides *which* files an operation touches and *where* they go.
 use super::*;
-#[cfg(not(target_os = "macos"))]
 use std::os::unix::ffi::OsStrExt;
 use wincom_core::entry::Sort;
 
@@ -62,8 +61,7 @@ fn sources_are_the_selection_or_else_the_cursor() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Uses a file name with bytes that are not valid UTF-8; macOS filesystems reject those.
-#[cfg(not(target_os = "macos"))]
+/// Uses a file name with bytes that are not valid UTF-8.
 #[test]
 fn sources_use_exact_on_disk_names() {
     let d = tmp("raw");
@@ -83,8 +81,7 @@ fn sources_use_exact_on_disk_names() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Uses a file name with bytes that are not valid UTF-8; macOS filesystems reject those.
-#[cfg(not(target_os = "macos"))]
+/// Uses a file name with bytes that are not valid UTF-8.
 #[test]
 fn rename_items_carry_raw_names_and_real_text() {
     let d = tmp("ritems");
@@ -115,8 +112,7 @@ fn rename_items_carry_raw_names_and_real_text() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Uses a file name with bytes that are not valid UTF-8; macOS filesystems reject those.
-#[cfg(not(target_os = "macos"))]
+/// Uses a file name with bytes that are not valid UTF-8.
 #[test]
 fn multi_rename_window_hands_over_raw_names() {
     let d = tmp("mwin");
@@ -768,5 +764,319 @@ fn clicking_empty_space_activates_the_panel() {
     assert_eq!(click(1.5, Secondary), (true, 1, Some(1)), "on a row");
     assert_eq!(click(6.5, Primary), (true, 0, None), "below the rows");
     assert_eq!(click(6.5, Secondary), (true, 0, None), "below the rows");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The app with a tray, without touching the user's settings; and what sends the tray's commands.
+fn app_in(d: &Path, ctx: &egui::Context) -> (App, std::sync::mpsc::Sender<tray::Cmd>) {
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let start = Start {
+        cfg: Config {
+            tray: false, // not a real one
+            ..Config::default()
+        },
+        state: State::default(),
+        state_file: d.join("state.json"),
+        warn: vec![],
+        ipc_rx: None,
+        can_hide: true,
+        reqs: vec![],
+        hidden: false,
+    };
+    let mut app = App::new(&cc, start);
+    let (tray, commands) = tray::fake();
+    app.tray = Some(tray);
+    (app, commands)
+}
+
+/// One pass of what runs also while the window is hidden; the visibility it asks for.
+fn pass(app: &mut App, ctx: &egui::Context, close: bool) -> Vec<bool> {
+    let mut raw = egui::RawInput::default();
+    if close {
+        let v = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+        v.events.push(egui::ViewportEvent::Close);
+    }
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut out = ctx.run_ui(raw, |ui| {
+        eframe::App::logic(app, &ui.ctx().clone(), &mut frame);
+    });
+    out.textures_delta.clear();
+    let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::ViewportCommand::Visible(v) => Some(*v),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A copy that waits for the answer to "overwrite?".
+fn copy_with_question(app: &mut App, d: &Path) {
+    std::fs::create_dir_all(d.join("to")).unwrap();
+    std::fs::write(d.join("f"), "new").unwrap();
+    std::fs::write(d.join("to/f"), "old").unwrap();
+    app.start_op(OpKind::Copy, vec![d.join("f")], Some(d.join("to")), true);
+    wait_while(|| !app.has_question());
+}
+
+#[test]
+fn a_question_brings_the_hidden_window_back() {
+    let d = tmp("hidden_question");
+    let ctx = egui::Context::default();
+    let (mut app, _commands) = app_in(&d, &ctx);
+    assert_eq!(pass(&mut app, &ctx, true), [false], "close hides");
+    assert!(
+        pass(&mut app, &ctx, false).is_empty(),
+        "and it stays hidden"
+    );
+    copy_with_question(&mut app, &d);
+    assert_eq!(pass(&mut app, &ctx, false), [true]);
+    // the user has seen it and hides the window anyway
+    assert_eq!(pass(&mut app, &ctx, true), [false]);
+    assert!(pass(&mut app, &ctx, false).is_empty());
+    app.queue.cancel_all();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn quit_from_the_tray_shows_its_warning() {
+    let d = tmp("hidden_quit");
+    let ctx = egui::Context::default();
+    let (mut app, commands) = app_in(&d, &ctx);
+    copy_with_question(&mut app, &d);
+    assert_eq!(pass(&mut app, &ctx, true), [false]);
+    commands.send(tray::Cmd::Quit).unwrap();
+    assert_eq!(pass(&mut app, &ctx, false), [true]);
+    assert!(
+        app.modal.is_some() && app.stopping.is_none(),
+        "it only asks"
+    );
+    commands.send(tray::Cmd::Quit).unwrap();
+    pass(&mut app, &ctx, false);
+    assert!(app.stopping.is_some());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn without_a_way_back_the_window_does_not_hide() {
+    let d = tmp("hidden_gone");
+    let ctx = egui::Context::default();
+    let (mut app, commands) = app_in(&d, &ctx);
+    assert_eq!(pass(&mut app, &ctx, true), [false]);
+    app.tray.as_ref().unwrap().online.store(false, Relaxed);
+    assert_eq!(pass(&mut app, &ctx, false), [true], "the icon is gone");
+    assert!(pass(&mut app, &ctx, true).is_empty(), "close closes");
+    app.tray.as_ref().unwrap().online.store(true, Relaxed);
+    app.can_hide = false; // Wayland without X11
+    assert!(pass(&mut app, &ctx, true).is_empty(), "close closes");
+    commands.send(tray::Cmd::Toggle).unwrap();
+    assert!(!pass(&mut app, &ctx, false).contains(&false));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_window_size_is_remembered_but_not_the_maximized_one() {
+    let d = tmp("window");
+    let ctx = egui::Context::default();
+    let (mut app, _commands) = app_in(&d, &ctx);
+    let mut show = |size: [f32; 2], maximized: bool| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+            ..Default::default()
+        };
+        let v = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+        v.maximized = Some(maximized);
+        let mut out = ctx.run_ui(raw, |ui| app.remember_window(ui.ctx()));
+        out.textures_delta.clear();
+        app.state().window
+    };
+    show([1200.0, 800.0], false);
+    let saved = show([2560.0, 1400.0], true);
+    let want = WindowSize {
+        width: 1200.0,
+        height: 800.0,
+        maximized: true,
+    };
+    assert_eq!(saved, want);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn every_toolbar_button_shows_when_it_is_under_the_mouse() {
+    let d = tmp("toolbar_hover");
+    let ctx = egui::Context::default();
+    let (mut app, _commands) = app_in(&d, &ctx);
+    for name in ["dark", "light"] {
+        let t = Theme::load(name).0;
+        theme::apply(&ctx, &t);
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let hover = theme::hex(&t.colors.button_hover_bg);
+        // the shapes painted once the mouse rests there
+        let mut draw = |mouse: egui::Pos2| {
+            let mut shapes = vec![];
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1500.0, 900.0),
+                    )),
+                    events: vec![egui::Event::PointerMoved(mouse)],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    app.toolbar(ui);
+                });
+                out.textures_delta.clear();
+                shapes = out.shapes;
+            }
+            shapes
+        };
+        let lit = |shapes: &[egui::epaint::ClippedShape], at: egui::Pos2| {
+            shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r) if r.fill == hover && r.rect.contains(at))
+            })
+        };
+        let away = draw(egui::pos2(700.0, 800.0));
+        let icons: Vec<egui::Pos2> = away
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            })
+            .collect();
+        assert!(icons.len() > 5, "{} icons", icons.len());
+        for at in icons {
+            assert!(!lit(&away, at), "{name}: {at:?} without the mouse");
+            assert!(lit(&draw(at), at), "{name}: {at:?} under the mouse");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Is a row tint painted at `at`?
+fn row_is_lit(shapes: &[egui::epaint::ClippedShape], text: egui::Color32, at: egui::Pos2) -> bool {
+    let tint = theme::row_hover(text);
+    shapes
+        .iter()
+        .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == tint && r.rect.contains(at)))
+}
+
+fn mouse_at(pos: egui::Pos2) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1000.0, 700.0),
+        )),
+        events: vec![Event::PointerMoved(pos)],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_file_under_the_mouse_is_highlighted() {
+    let d = tmp("row_hover");
+    std::fs::write(d.join("a"), "").unwrap();
+    let ctx = egui::Context::default();
+    let pal = theme::Pal::from(&Theme::default().colors);
+    let mut p = Panel {
+        tabs: vec![loaded(&d)],
+        active: 0,
+        view: Default::default(),
+        rect: egui::Rect::NOTHING,
+    };
+    // rows: ".." with the cursor, "a", then nothing
+    for (row, want) in [(0.5, true), (1.5, true), (6.5, false)] {
+        let mut last = (vec![], egui::Pos2::ZERO);
+        for _ in 0..4 {
+            let at = p.tabs[0].list_rect.min.max(egui::Pos2::ZERO);
+            let at = at + egui::vec2(50.0, row * 20.0);
+            let mut out = ctx.run_ui(mouse_at(at), |ui| {
+                panel::draw(ui, &mut p, &pal, true, 0, 12.0, 20.0, None, None);
+            });
+            out.textures_delta.clear();
+            last = (out.shapes, at);
+        }
+        assert_eq!(row_is_lit(&last.0, pal.text, last.1), want, "row {row}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_search_result_under_the_mouse_is_highlighted() {
+    let d = tmp("search_hover");
+    std::fs::write(d.join("found-me.txt"), "a").unwrap();
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0); // a window fading in changes the colours
+    let mut w = search::SearchWin::new(&d, true);
+    let (mut mouse, mut lit) = (egui::Pos2::ZERO, false);
+    for i in 0..12 {
+        if i == 3 {
+            wait_while(|| w.running());
+        }
+        let mut text = egui::Color32::TRANSPARENT;
+        let mut raw = mouse_at(mouse);
+        if i == 2 {
+            raw.events.push(Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            });
+        }
+        let mut out = ctx.run_ui(raw, |ui| {
+            text = ui.visuals().text_color();
+            w.show(ui.ctx(), 14.0, i == 2);
+        });
+        out.textures_delta.clear();
+        lit = row_is_lit(&out.shapes, text, mouse);
+        assert!(i > 5 || !lit, "the mouse is not there yet");
+        if i >= 5 {
+            let row = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "found-me.txt" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+            mouse = row.expect("the result is listed");
+        }
+    }
+    assert!(lit);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The backdrop that keeps clicks from the main window must stay below the dialog.
+#[test]
+fn the_mouse_works_in_a_dialog() {
+    let d = tmp("dialog_mouse");
+    let ctx = egui::Context::default();
+    let mut w = search::SearchWin::new(&d, true);
+    let (mut mouse, mut closed) = (egui::Pos2::ZERO, false);
+    for i in 0..10 {
+        let mut raw = mouse_at(mouse);
+        if i == 6 || i == 7 {
+            raw.events.push(Event::PointerButton {
+                pos: mouse,
+                button: egui::PointerButton::Primary,
+                pressed: i == 6,
+                modifiers: Default::default(),
+            });
+        }
+        let mut out = ctx.run_ui(raw, |ui| {
+            closed |= matches!(w.show(ui.ctx(), 14.0, false), search::Outcome::Close);
+        });
+        out.textures_delta.clear();
+        let close = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Close" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        });
+        if i == 4 {
+            mouse = close.expect("a Close button");
+        }
+    }
+    assert!(closed);
     let _ = std::fs::remove_dir_all(&d);
 }

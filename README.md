@@ -3,7 +3,7 @@
 [![CI](https://github.com/johnykvsky/wincom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/johnykvsky/wincom/actions/workflows/ci.yml)
 ![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjohnykvsky%2Fwincom%2Fmain%2Fcrates%2Fapp%2FCargo.toml&query=%24.package.version&prefix=v&label=version&color=brightgreen)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)
+![Platform](https://img.shields.io/badge/platform-Linux-lightgrey)
 ![Language](https://img.shields.io/badge/language-Rust-orange)
 ![GUI](https://img.shields.io/badge/GUI-egui%20%2F%20eframe-blue)
 
@@ -13,7 +13,7 @@ Fast, simple two-panel file manager in Rust (egui). Inspired by Total Commander 
 
 ![Screenshot](wincom.jpg)
 
-Linux and macOS; no network, no plugins, English only.
+Linux only; no network, no plugins, English only.
 See [how it compares to Double Commander and Total Commander](COMPARISON.md).
 
     cargo run --release -p wincom
@@ -21,20 +21,20 @@ See [how it compares to Double Commander and Total Commander](COMPARISON.md).
 Layout: `crates/core` (listing, sorting, file operations, watcher, config - no UI) and `crates/app` (egui UI).
 Run `make help` for build targets: `build`, `run`, `test`, `test-fat` (FAT/exFAT tests on loop-mounted images, needs sudo), `check`, `lint`, `fmt`, `clean`, `install`/`uninstall`, `reset-config`.
 
-## Config (`~/.config/wincom/`, macOS: `~/Library/Application Support/wincom/`)
-Settings live in `~/.config/wincom/config.json` on Linux (on macOS: `~/Library/Application Support/wincom/config.json`). **Settings -> Edit settings (config.json)...** opens it in your `editor`, and
+## Config (`~/.config/wincom/`)
+Settings live in `~/.config/wincom/config.json`. **Settings -> Edit settings (config.json)...** opens it in your `editor`, and
 **Settings -> Reload settings** applies it without a restart. Every option (theme, editor/viewer, terminal, toolbar, keys, ...)
 is listed and explained in [SETTINGS.md](SETTINGS.md).
 
 ## Keyboard shortcuts
 All default keys (Total Commander / Double Commander style) are listed in [SHORTCUTS.md](SHORTCUTS.md).
-On macOS every `Ctrl+` shortcut in the docs is `Cmd` (`⌘`), and `Cmd+Q` quits as well as F10.
 
 ## Command-line options and single instance
     wincom [OPTIONS] [PATH]...        -l/--left DIR   -r/--right DIR   --hidden   -V/--version   -h/--help
 Every PATH opens as a new tab in the active panel (a file path opens its folder with the cursor on the file; an already open folder just gets focus).
 `-l` / `-r` target a specific panel. With `"single_instance": true` (default) a second `wincom ...` hands its folders to the running window
 (brought to the front, also from the tray) and exits; a stale socket from a crashed instance is detected and replaced.
+The size of the window is remembered for the next start.
 
 `--hidden` starts minimized to the tray (needs `"tray": true`; without a tray the window is shown normally).
 
@@ -45,42 +45,6 @@ Every PATH opens as a new tab in the active panel (a file path opens its folder 
 - **Start at login**: Show -> *Start at login (in tray)* (checkbox; also bindable as the `toggle_autostart` action) writes / removes
   `~/.config/autostart/wincom.desktop`, which runs `wincom --hidden`. At login wincom then sits in the tray; click the tray icon to open it.
   The entry points to the binary you ran when you ticked it, so tick it again after moving the binary.
-- **macOS**: `make mac-app` builds `dist/wincom.app` (with icon and an ad-hoc signature), `make mac-install` copies it to
-  `/Applications` and `make uninstall-mac` removes it and the login entry. On macOS *Start at login* writes
-  `~/Library/LaunchAgents/com.wincom.plist` instead of the XDG `.desktop` entry, the tray icon is in the menu bar, and
-  "Open with" lists the `.app` bundles in `~/Applications`, `/Applications` and `/System/Applications`.
-  While the window is hidden in the menu bar wincom has no Dock icon; *Show wincom* in the menu-bar menu brings both back.
-  Trash (F8) moves items to the Finder Trash without asking for permission to control Finder, so Finder's *Put Back* is
-  not offered for them (drag them out of the Trash instead). There is no native app menu: Cmd+Q is wincom's own quit
-  (it waits for running copies), so the system's *Hide* / *Minimize* menu shortcuts are not available.
-
-## Status bar
-The line under the panels describes the file under the cursor: name, **type** (from the file's magic bytes and extension - e.g.
-`ELF executable`, `PNG image`, `Rust source (UTF-8 text)`, `Script (python3)`, `Symbolic link to ...`), **permissions** (`-rw-r--r-- (0644)`),
-owner:group, exact size and modification time. Turn it off with `"status_bar": false` or Show -> Status bar.
-
-## Panels and columns
-- **Splitter**: drag the gap between the panels (double-click = 50/50). Remembered.
-- **Columns** (per panel): drag the borders in the header to resize; right-click the header to show/hide Ext, Size, Date, Attr and to show
-  **exact sizes** (`1 234 567`). Name fills the free space until you resize it; the last visible column stretches.
-  **Back to default sizes**: double-click a border (that column) or right-click the header -> *Reset column widths* (all columns of that panel).
-  Columns, sort order and direction are remembered per panel in `state.json` (like tabs and the splitter, saved a few seconds after a change and on exit).
-- **Terminal**: **Tools -> Open terminal here** (and Ctrl+Shift+T) opens a terminal in the current folder, using `terminal_open`.
-
-## Mouse and hidden gestures
-- **Right-click a file**: Open, Open with, View, Edit, Copy/Cut/Paste/Move/Rename/Delete, New folder, Copy path, Checksums, Properties.
-- **Drag files** to the other panel, onto a folder (or `..`), to the desktop or another application, or from them into a
-  panel: see [Drag and drop](#drag-and-drop).
-- **Right-click a column header**: choose columns, exact sizes, reset widths. **Double-click a header border**: reset that column.
-- **Drag the gap between the panels**: resize them; **double-click it**: back to 50/50.
-- **Click a header title**: sort (click again to reverse). **Toolbar** (under the menu): icon buttons
-  for the active panel - hover one for its name and shortcut. The first one is the **drives menu** (Home, `/`, mounted
-  drives with free space). The operations button shows how many operations are running or waiting.
-- **`/` `~` `<` / `>` buttons** (right end of the free-space line, as in Double Commander): go to the root folder, the home
-  folder, or show the other panel's folder in this panel.
-- **Click the path bar** or press F2 on `..` / Ctrl+L: edit the path. **Click a tab**: switch; `Ctrl+T` / `Ctrl+W` open / close tabs.
-- **Progress strip** (while copying): Pause / Cancel, or *Queue...* for the full operations list.
-- **Tray icon**: click = show / hide the window, right-click = menu (Show wincom, Quit).
 
 ## Drag and drop
 Dragging a selected entry takes the whole selection, dragging any other entry takes only that one. `Esc` cancels.
@@ -88,10 +52,10 @@ Dragging a selected entry takes the whole selection, dragging any other entry ta
   the folder under the pointer; the target is outlined. A small menu asks **Copy here / Move here**; hold `Ctrl` (copy) or
   `Shift` (move) while dropping to skip it. It then runs as a normal operation, with the usual questions about existing files.
 - **Out of wincom**: the receiving application decides what to do with the files. wincom offers a copy, or a move while
-  `Shift` is held. On macOS, Finder chooses as usual (move on the same disk, copy to another; `Option` / `Cmd` change it).
+  `Shift` is held.
 - Entries inside an archive cannot be dragged (extract them with F5), and nothing can be dropped into one.
 - **Wayland**: only dragging between the panels works. For other applications, X11 (also a Cinnamon, XFCE or KDE X11
-  session) or macOS is needed.
+  session) is needed.
 
 ## Viewer (F3)
 Opens in its own window; reads the file on demand, so any size opens instantly. Text only: no image/audio/video preview.
@@ -176,7 +140,10 @@ archive) opens any of them as an archive. The format is recognised by the file's
 ## System tray and quick search
 - **Tray** (`"tray": true`): a tray icon (StatusNotifierItem - KDE, Cinnamon, XFCE, GNOME with AppIndicator). The window's close
   button hides the window to the tray; click the icon to show/hide it, or use its menu. **F10 / File → Exit / tray → Quit** really quit.
-  If the desktop has no tray host, the close button simply exits.
+  If the desktop has no tray host, the close button simply exits. The hidden window comes back by itself when an operation
+  has a question or a problem to report, or when the tray icon disappears.
+  On Wayland a window cannot be hidden, so with the tray on wincom runs through XWayland there; without XWayland the
+  close button exits.
 - **Quick search** (`"quick_search_letters": true`): just type letters to jump to the first file/folder starting with them (case-insensitive).
   Keep typing to refine, ↑/↓ for the next/previous match, Enter opens, Esc cancels; the bar turns red when nothing matches.
   With the option off, only `Ctrl+S` starts quick search.

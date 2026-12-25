@@ -4,7 +4,6 @@ mod checksum;
 mod cli;
 mod dialogs;
 mod dnd;
-mod dock;
 mod input;
 mod ipc;
 mod keys;
@@ -15,6 +14,7 @@ mod ops_ui;
 mod panel;
 mod props;
 mod search;
+mod system_theme;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wincom_core::config::{Config, State, Theme};
+use wincom_core::config::{Config, State, Theme, WindowSize};
 use wincom_core::entry::{Sort, SortKey};
 use wincom_core::location::Location;
 use wincom_core::mask::Mask;
@@ -42,6 +42,9 @@ use wincom_core::queue::{self, JobState};
 struct App {
     cfg: Config,
     theme: Theme,
+    /// what [`App::theme`] was loaded from; with the setting "auto", "dark" or "light"
+    theme_name: String,
+    system: system_theme::System,
     pal: theme::Pal,
     keymap: Keymap,
     panels: [Panel; 2],
@@ -104,6 +107,13 @@ struct App {
     /// the user really wants to exit (as opposed to pressing the window's close button)
     quitting: bool,
     window_hidden: bool,
+    /// a dialog was already open when the window was hidden: it does not bring the window back
+    hidden_with_question: bool,
+    /// not everywhere: see [`tray::use_x11`]
+    can_hide: bool,
+    /// size of the window, for the next start
+    window: WindowSize,
+    state_file: PathBuf,
     /// start minimized to the tray: hide on the first frame (eframe shows the window after it)
     start_hidden: bool,
 }
@@ -234,17 +244,41 @@ fn file_info(e: &wincom_core::entry::Entry, path: &Path) -> String {
     parts.join("   |   ")
 }
 
+/// What is known before the window opens.
+struct Start {
+    cfg: Config,
+    state: State,
+    state_file: PathBuf,
+    /// problems with these files
+    warn: Vec<String>,
+    /// what later starts of wincom send
+    ipc_rx: Option<std::sync::mpsc::Receiver<ipc::Msg>>,
+    can_hide: bool,
+    reqs: Vec<cli::Req>,
+    /// start in the tray
+    hidden: bool,
+}
+
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, reqs: Vec<cli::Req>, hidden: bool) -> App {
+    fn new(cc: &eframe::CreationContext<'_>, start: Start) -> App {
+        let Start {
+            cfg,
+            state: st,
+            state_file,
+            mut warn,
+            ipc_rx,
+            can_hide,
+            reqs,
+            hidden,
+        } = start;
         // temporary copies left by a wincom that did not exit normally
         std::thread::spawn(wincom_core::archive::temp::clean_stale);
-        let (cfg, w0) = Config::load();
-        let mut warn: Vec<String> = w0.into_iter().collect();
-        let (theme, tw) = Theme::load(&cfg.theme);
+        let system = system_theme::System::default();
+        let theme_name = system.resolve(&cfg.theme, &cc.egui_ctx).to_string();
+        let (theme, tw) = Theme::load(&theme_name);
         warn.extend(tw);
         let (keymap, kw) = Keymap::new(&cfg.keys);
         let bw = toolbar::check(&cfg);
-        let st = State::load();
         let home = dirs::home_dir().unwrap_or_else(|| "/".into());
         let mk = |paths: &Vec<String>, act: usize, view: &wincom_core::config::PanelView| {
             let sort = Sort {
@@ -283,6 +317,8 @@ impl App {
             active: st.active_panel.min(1),
             cfg,
             theme,
+            theme_name,
+            system,
             keymap,
             quick: None,
             modal: None,
@@ -311,7 +347,7 @@ impl App {
             ctx_menu: None,
             dnd: dnd::Dnd::new(cc),
             desktop_apps: None,
-            ipc_rx: None,
+            ipc_rx,
             info: None,
             info_job: None,
             saved: (st.clone(), Instant::now()),
@@ -325,6 +361,10 @@ impl App {
             tray: None,
             quitting: false,
             window_hidden: false,
+            hidden_with_question: false,
+            can_hide,
+            window: st.window,
+            state_file,
             start_hidden: false,
         };
         {
@@ -335,15 +375,12 @@ impl App {
         if app.cfg.tray {
             app.tray = tray::start(cc.egui_ctx.clone());
         }
-        if app.cfg.single_instance {
-            app.ipc_rx = ipc::serve(cc.egui_ctx.clone());
-        }
         for r in &reqs {
             app.open_req(r);
         }
         if hidden {
             // the window was created invisible; without a tray there would be no way to get it back
-            app.start_hidden = app.tray.is_some();
+            app.start_hidden = app.can_hide_in_tray();
         }
         warn.extend(kw);
         warn.extend(bw);
@@ -366,6 +403,7 @@ impl App {
             active_panel: self.active,
             views: [self.panels[0].view.clone(), self.panels[1].view.clone()],
             split: self.split,
+            window: self.window,
         }
     }
 
@@ -374,7 +412,7 @@ impl App {
         if let Some(j) = self.save_job.take() {
             let _ = j.join();
         }
-        self.state().save();
+        self.state().save_to(&self.state_file);
     }
 
     /// Saves the session now and then while it changes (on a worker thread: flushing a busy disk takes long).
@@ -388,7 +426,8 @@ impl App {
         let st = self.state();
         if st != self.saved.0 {
             self.saved.0 = st.clone();
-            self.save_job = Some(std::thread::spawn(move || st.save()));
+            let file = self.state_file.clone();
+            self.save_job = Some(std::thread::spawn(move || st.save_to(&file)));
         }
     }
 
@@ -654,6 +693,7 @@ impl App {
                      Files already finished are kept; the one being written is removed."
                         .into(),
                 );
+                self.show_window(ctx); // it may be hidden or minimized
                 return;
             }
             self.queue.cancel_all();
@@ -682,7 +722,6 @@ impl App {
 
     fn show_window(&mut self, ctx: &egui::Context) {
         self.window_hidden = false;
-        dock::set_visible(true);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -690,12 +729,44 @@ impl App {
 
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.window_hidden = true;
-        dock::set_visible(false);
+        self.hidden_with_question = self.has_question();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
-    fn tray_online(&self) -> bool {
-        self.tray.as_ref().is_some_and(|t| t.online.load(Relaxed))
+    /// Without the icon there would be no way back to a hidden window.
+    fn can_hide_in_tray(&self) -> bool {
+        self.can_hide && self.tray.as_ref().is_some_and(|t| t.online.load(Relaxed))
+    }
+
+    /// A dialog is open, or an operation waits for an answer.
+    fn has_question(&self) -> bool {
+        self.modal.is_some() || self.queue.jobs.iter().any(|j| j.waiting_for_user())
+    }
+
+    /// Brings the hidden window back when the tray icon is gone, or when something new has to be answered.
+    fn check_hidden(&mut self, ctx: &egui::Context) {
+        if !self.window_hidden || self.quitting {
+            return;
+        }
+        let question = self.has_question();
+        if !self.can_hide_in_tray() || (question && !self.hidden_with_question) {
+            self.show_window(ctx);
+        }
+        self.hidden_with_question &= question;
+    }
+
+    /// Notes the size of the window, for the next start.
+    fn remember_window(&mut self, ctx: &egui::Context) {
+        let (maximized, fullscreen) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.maximized.unwrap_or(false), v.fullscreen.unwrap_or(false))
+        });
+        self.window.maximized = maximized;
+        // the size to go back to is the one from before
+        if !maximized && !fullscreen {
+            let size = ctx.viewport_rect().size() * ctx.zoom_factor();
+            (self.window.width, self.window.height) = (size.x, size.y);
+        }
     }
 
     fn poll_chmod(&mut self) {
@@ -918,7 +989,7 @@ impl eframe::App for App {
                 tray::Cmd::Show => self.show_window(ctx),
                 tray::Cmd::Toggle => {
                     let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
-                    if self.window_hidden || !focused {
+                    if self.window_hidden || !focused || !self.can_hide_in_tray() {
                         self.show_window(ctx)
                     } else {
                         self.hide_window(ctx)
@@ -927,7 +998,7 @@ impl eframe::App for App {
             }
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            if self.tray_online() {
+            if self.can_hide_in_tray() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide_window(ctx);
             } else if self.queue.active() || self.stopping.is_some() {
@@ -936,6 +1007,8 @@ impl eframe::App for App {
                 self.quit(ctx);
             }
         }
+        self.check_hidden(ctx);
+        self.follow_desktop_theme();
         let loading = self
             .panels
             .iter()
@@ -957,6 +1030,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.remember_window(&ctx);
         if self.theme_dirty {
             theme::apply(&ctx, &self.theme);
             self.theme_dirty = false;
@@ -1170,33 +1244,13 @@ impl eframe::App for App {
         self.viewers.retain_mut(|v| !v.show(&ctx, pal, size));
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.dnd.fix_input(raw);
-    }
-
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_state();
         self.arc_open.temp.cleanup();
         if self.ipc_rx.is_some() {
-            let _ = std::fs::remove_file(ipc::socket_path());
+            ipc::stop();
         }
     }
-}
-
-/// macOS: no winit default menu bar. Its "Quit" item owns Cmd+Q and calls `terminate:`, which ends the process
-/// at once - a running copy is cut off mid-file and the state is not saved. Without it Cmd+Q reaches the app
-/// as the `ctrl+q` key (see `keys::combo`) and goes through the normal quit path, like F10.
-#[cfg(target_os = "macos")]
-fn macos_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
-    use winit::platform::macos::EventLoopBuilderExtMacOS;
-    Some(Box::new(|b| {
-        b.with_default_menu(false);
-    }))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn macos_event_loop_hook() -> Option<eframe::EventLoopBuilderHook> {
-    None
 }
 
 fn main() -> eframe::Result {
@@ -1216,20 +1270,24 @@ fn main() -> eframe::Result {
         }
         cli::Parsed::Run { reqs, hidden } => (reqs, hidden),
     };
-    // a second launch hands its folders to the running window and exits
-    let single = Config::load().0.single_instance;
-    if single && hidden && reqs.is_empty() {
-        if ipc::running() {
-            return Ok(());
+    let (cfg, problem) = Config::load();
+    // a second launch hands its folders to the running window and exits; autostart while already running has
+    // nothing to do
+    let ctx = Arc::new(std::sync::OnceLock::new());
+    let mut ipc_rx = None;
+    if cfg.single_instance {
+        match ipc::start(&ipc::folder(), &reqs, hidden) {
+            ipc::Start::HandedOver => return Ok(()),
+            ipc::Start::First(i) => ipc_rx = Some(i.listen(ctx.clone())),
+            ipc::Start::Alone => {}
         }
     }
-    // autostart while already running: nothing to do
-    else if single && ipc::send(&reqs) {
-        return Ok(());
-    }
-    let opts = eframe::NativeOptions {
+    let state_file = State::path();
+    let (state, state_problem) = State::load_from(&state_file);
+    let mut opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1500.0, 900.0])
+            .with_inner_size([state.window.width, state.window.height])
+            .with_maximized(state.window.maximized)
             .with_min_inner_size([900.0, 500.0])
             .with_title(concat!("wincom ", env!("CARGO_PKG_VERSION")))
             .with_app_id("wincom")
@@ -1238,12 +1296,24 @@ fn main() -> eframe::Result {
                 width: 64,
                 height: 64,
             }),
-        event_loop_builder: macos_event_loop_hook(),
         ..Default::default()
+    };
+    let start = Start {
+        can_hide: cfg.tray && tray::use_x11(&mut opts),
+        warn: problem.into_iter().chain(state_problem).collect(),
+        cfg,
+        state,
+        state_file,
+        ipc_rx,
+        reqs,
+        hidden,
     };
     eframe::run_native(
         "wincom",
         opts,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, reqs, hidden)))),
+        Box::new(move |cc| {
+            let _ = ctx.set(cc.egui_ctx.clone());
+            Ok(Box::new(App::new(cc, start)))
+        }),
     )
 }

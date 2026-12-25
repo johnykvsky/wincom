@@ -86,7 +86,6 @@ impl RenameWin {
     }
 
     #[cfg(test)]
-    #[cfg_attr(target_os = "macos", allow(dead_code))] // used by a Linux-only (non-UTF-8 name) test
     pub(crate) fn set_name_mask(&mut self, m: &str) {
         self.opts.name_mask = m.into();
     }

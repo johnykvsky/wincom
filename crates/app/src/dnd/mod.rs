@@ -1,21 +1,16 @@
 //! Drag and drop of files: between the panels, out to other applications and in from them.
 //!
 //! winit cannot start a drag, and what it reports about files dropped on the window lacks the position (and on X11
-//! it replaces links by what they point to). So on X11 [`x11`] speaks the XDND protocol itself, both ways. On macOS
-//! AppKit runs the drag ([`macos`]) and winit reports the drops. On Wayland only drags inside the window work.
+//! it replaces links by what they point to). So on X11 [`x11`] speaks the XDND protocol itself, both ways. On
+//! Wayland only drags inside the window work.
 use super::*;
 use eframe::egui::{Pos2, Rect};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Mutex;
 
-#[cfg(target_os = "macos")]
-#[path = "macos.rs"]
-mod native;
-#[cfg(target_os = "linux")]
 #[path = "x11.rs"]
 mod native;
-#[cfg(target_os = "linux")]
 mod uri;
 
 /// Files dropped on the window.
@@ -139,19 +134,6 @@ impl Dnd {
             ask: None,
         }
     }
-
-    /// macOS ends a drag without telling winit that the button was released: do it here.
-    pub fn fix_input(&self, raw: &mut egui::RawInput) {
-        if self.native.as_ref().is_some_and(|n| n.take_released()) {
-            raw.events.push(Event::PointerButton {
-                pos: Pos2::ZERO,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: Default::default(),
-            });
-            raw.events.push(Event::PointerGone);
-        }
-    }
 }
 
 impl App {
@@ -248,16 +230,13 @@ impl App {
         }
     }
 
-    /// Files dropped the way winit reports them: always on macOS, on X11 only from an application that does not
+    /// Files dropped the way winit reports them: only from an X11 application that does not
     /// know about XDND proxies.
     fn winit_drops(&mut self, ctx: &egui::Context) {
         let Some(n) = &self.dnd.native else { return };
-        let (hovering, paths) = ctx.input(|i| {
+        let paths: Vec<_> = ctx.input(|i| {
             let d = &i.raw.dropped_files;
-            (
-                !i.raw.hovered_files.is_empty(),
-                d.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>(),
-            )
+            d.iter().map(|f| f.path().to_path_buf()).collect()
         });
         if !paths.is_empty() {
             if let Some(pos) = n.pointer() {
@@ -266,14 +245,6 @@ impl App {
                     pos,
                     how: None,
                 });
-            }
-        } else if cfg!(target_os = "macos") {
-            self.dnd
-                .shared
-                .set_hover(if hovering { n.pointer() } else { None });
-            if hovering {
-                // winit does not report the pointer moving meanwhile
-                ctx.request_repaint_after(Duration::from_millis(30));
             }
         }
     }
@@ -336,10 +307,7 @@ impl App {
                 egui::StrokeKind::Inside,
             );
         }
-        // on macOS the system draws the dragged files
-        let Some(own) = own.filter(|_| !cfg!(target_os = "macos")) else {
-            return;
-        };
+        let Some(own) = own else { return };
         let font = egui::FontId::proportional(self.theme.font.size);
         let text = p.layout_no_wrap(label(&own.paths), font, self.pal.cursor_text);
         let at = pos + egui::vec2(16.0, 12.0);
@@ -366,13 +334,9 @@ impl App {
                     ui.add(egui::Label::new(egui::RichText::new(what).weak()).truncate());
                     ui.separator();
                     let mut item = |label: &str, key: &str| {
-                        // macOS does not tell which keys were held at the drop
-                        let key = if cfg!(target_os = "macos") && key != "Esc" {
-                            " "
-                        } else {
-                            key
-                        };
-                        let b = egui::Button::new(label).frame(false).shortcut_text(key);
+                        let b = egui::Button::new(label)
+                            .frame_when_inactive(false)
+                            .shortcut_text(key);
                         ui.add_sized([ui.available_width(), 0.0], b).clicked()
                     };
                     if item("Copy here", "Ctrl+drag") {

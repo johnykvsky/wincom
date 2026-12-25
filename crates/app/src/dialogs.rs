@@ -523,8 +523,19 @@ pub(super) fn hold<R>(ctx: &egui::Context, shown: &Option<egui::InnerResponse<R>
             ui.allocate_response(rect.size(), egui::Sense::click_and_drag());
         });
     let layer = shown.response.layer_id;
-    ctx.move_to_top(backdrop.response.layer_id);
+    let below = backdrop.response.layer_id;
+    ctx.move_to_top(below);
     ctx.move_to_top(layer);
+    // `move_to_top` keeps the order of the two. The backdrop is new after the first dialog, so it would stay above
+    // it and take its clicks; once is enough to put that right.
+    let covered = ctx.memory(|m| {
+        let place = |id| m.layer_ids().position(|l| l == id);
+        place(layer) < place(below)
+    });
+    if covered {
+        ctx.set_sublayer(below, layer);
+        ctx.request_repaint();
+    }
     ctx.memory_mut(|m| m.set_modal_layer(layer));
 }
 

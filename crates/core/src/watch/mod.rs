@@ -1,15 +1,7 @@
-//! Directory watcher: Linux uses inotify, macOS uses FSEvents (`notify`). Both implementations
-//! keep the same API: a background thread records which watched directories changed, then
-//! calls `wake` so the UI can repaint.
-#[cfg(target_os = "linux")]
+//! Directory watcher (inotify): a background thread records which watched directories changed,
+//! then calls `wake` so the UI can repaint.
 mod linux;
-#[cfg(target_os = "linux")]
 pub use linux::Watcher;
-
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-pub use macos::Watcher;
 
 #[cfg(test)]
 mod tests {

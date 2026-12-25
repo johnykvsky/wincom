@@ -1,24 +1,15 @@
-//! System tray icon: Linux uses StatusNotifierItem over D-Bus (`ksni`), macOS uses the menu bar
-//! (NSStatusItem via `tray-icon`). Both expose the same `Tray`/`Cmd` API.
-#[cfg_attr(target_os = "macos", allow(dead_code))] // `Toggle` (left click on the icon) is Linux-only: macOS opens the menu
+//! System tray icon: StatusNotifierItem over D-Bus (`tray_icon.rs`).
 pub enum Cmd {
     Toggle,
     Show,
     Quit,
 }
 
-#[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
-pub use linux::{start, Tray};
-
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-pub use macos::start;
-
-#[cfg(target_os = "macos")]
-pub use macos::Tray;
+mod tray_icon;
+#[cfg(test)]
+pub use linux::fake;
+pub use linux::{start, use_x11, Tray};
 
 /// App icon (two panels on a blue tile) as RGBA, used for the tray and the window.
 pub fn icon_rgba(n: usize) -> Vec<u8> {
