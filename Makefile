@@ -1,29 +1,57 @@
-CARGO ?= cargo
-BIN   := target/release/wincom
+# Installs for the current user by default. For everyone:
+#   make build && sudo make install PREFIX=/usr/local
+CARGO  ?= cargo
 PREFIX ?= $(HOME)/.local
+BIN    := target/release/wincom
+ARGS   ?=
+BINDIR  := $(DESTDIR)$(PREFIX)/bin
+APPDIR  := $(DESTDIR)$(PREFIX)/share/applications
+HICOLOR := $(DESTDIR)$(PREFIX)/share/icons/hicolor
 CONFIG_DIR := $(HOME)/.config/wincom
 AUTOSTART := $(HOME)/.config/autostart/wincom.desktop
 
+# Under sudo, HOME is root's: the default PREFIX would install into /root/.local.
+define not_root_home
+	@if [ "$$(id -u)" = 0 ] && [ "$(origin PREFIX)" = file ]; then \
+		echo "as root, give PREFIX: sudo make $@ PREFIX=/usr/local (or run make $@ without sudo)"; exit 1; fi
+endef
+
+# Builds first, but never as root: that would leave root-owned files in target/.
+define build_unless_root
+	@if [ "$$(id -u)" != 0 ]; then $(MAKE) --no-print-directory build; \
+	elif [ ! -x $(BIN) ]; then echo "$(BIN) not found: run 'make build' first, without sudo"; exit 1; fi
+endef
+
+# Tells the desktop about the change. Skipped for staged installs. An icon cache
+# is only updated if there is one: a new one would hide icons added later.
+define refresh
+	@if [ -z "$(DESTDIR)" ]; then \
+		update-desktop-database -q "$(APPDIR)" 2>/dev/null; \
+		if [ -f "$(HICOLOR)/icon-theme.cache" ]; then gtk-update-icon-cache -qtf "$(HICOLOR)"; fi; \
+		touch "$(HICOLOR)" 2>/dev/null; \
+	fi; true
+endef
+
 .DEFAULT_GOAL := help
-.PHONY: help build debug run run-debug test test-fat check fmt lint clean distclean install uninstall validate reset-config
+.PHONY: help build debug run run-debug test test-fat check fmt lint clean install uninstall validate reset-config
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  %-14s %s\n",$$1,$$2}'
 
 build: ## Optimized release build
-	$(CARGO) build --release
+	$(CARGO) build --release --locked
 
 debug: ## Debug build
 	$(CARGO) build
 
-run: ## Build (release) and run
-	$(CARGO) run --release -p wincom
+run: ## Build and start (make run ARGS="--left /tmp")
+	$(CARGO) run --release -p wincom -- $(ARGS)
 
 run-debug: ## Build (debug) and run
-	$(CARGO) run -p wincom
+	$(CARGO) run -p wincom -- $(ARGS)
 
 test: ## Run all tests
-	$(CARGO) test --workspace
+	$(CARGO) test --workspace --locked
 
 test-fat: ## Tests on loop-mounted FAT and exFAT images (needs sudo, dosfstools, exfatprogs)
 	@set -e; T=$$(mktemp -d); \
@@ -35,37 +63,33 @@ test-fat: ## Tests on loop-mounted FAT and exFAT images (needs sudo, dosfstools,
 	sudo mount -t exfat -o loop,uid=$$(id -u),gid=$$(id -g) $$T/exfat.img $$T/exfat; \
 	WINCOM_TEST_FAT=$$T/fat WINCOM_TEST_EXFAT=$$T/exfat $(CARGO) test -p wincom-core --test fat -- --nocapture
 
-check: ## Fast compile check (no codegen)
-	$(CARGO) check --workspace --all-targets
+lint: ## Check formatting and common mistakes
+	$(CARGO) fmt --all --check
+	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
 
 fmt: ## Format the code
 	$(CARGO) fmt --all
 
-lint: ## Clippy with warnings as errors
-	$(CARGO) clippy --workspace --all-targets -- -D warnings
+check: lint test ## What CI runs: do this before a push
 
 clean: ## Remove build artifacts (target/ and dist/)
 	$(CARGO) clean
 	rm -rf dist
 
-distclean: clean ## clean + remove Cargo.lock
-	rm -f Cargo.lock
+install: ## Build and install the app, menu entry and icon
+	$(not_root_home)
+	$(build_unless_root)
+	install -Dm755 $(BIN) "$(BINDIR)/wincom"
+	install -Dm644 data/wincom.desktop "$(APPDIR)/wincom.desktop"
+	sed -i 's|@BIN@|$(PREFIX)/bin/wincom|' "$(APPDIR)/wincom.desktop"
+	install -Dm644 data/wincom.svg "$(HICOLOR)/scalable/apps/wincom.svg"
+	$(refresh)
 
-install: build ## Install binary, desktop entry and icon to $(PREFIX) (default ~/.local)
-	install -Dm755 $(BIN) $(DESTDIR)$(PREFIX)/bin/wincom
-	mkdir -p $(DESTDIR)$(PREFIX)/share/applications
-	sed 's|@BIN@|$(PREFIX)/bin/wincom|' data/wincom.desktop > $(DESTDIR)$(PREFIX)/share/applications/wincom.desktop
-	install -Dm644 data/wincom.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/wincom.svg
-	@if [ -z "$(DESTDIR)" ]; then \
-	  update-desktop-database $(PREFIX)/share/applications 2>/dev/null || true; \
-	  gtk-update-icon-cache -q -t -f $(PREFIX)/share/icons/hicolor 2>/dev/null || true; \
-	fi
-	@echo "installed to $(PREFIX); make sure $(PREFIX)/bin is in your PATH"
-
-uninstall: ## Remove what install put in $(PREFIX), and the login autostart entry
-	rm -f $(DESTDIR)$(PREFIX)/bin/wincom $(DESTDIR)$(PREFIX)/share/applications/wincom.desktop \
-	  $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/wincom.svg
-	@if [ -z "$(DESTDIR)" ]; then rm -f "$(AUTOSTART)"; update-desktop-database $(PREFIX)/share/applications 2>/dev/null || true; fi
+uninstall: ## Remove what install added, and the login autostart entry
+	$(not_root_home)
+	rm -f "$(BINDIR)/wincom" "$(APPDIR)/wincom.desktop" "$(HICOLOR)/scalable/apps/wincom.svg"
+	@if [ -z "$(DESTDIR)" ]; then rm -f "$(AUTOSTART)"; fi
+	$(refresh)
 
 validate: ## Check data/wincom.desktop with desktop-file-validate
 	desktop-file-validate data/wincom.desktop

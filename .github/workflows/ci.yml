@@ -18,7 +18,7 @@ env:
 
 jobs:
   check:
-    name: Clippy and tests
+    name: Format, clippy and tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -30,16 +30,17 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal --component clippy
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The same commands as `make check` on your computer.
+      - name: Formatting and clippy
+        run: make lint
 
       - name: Tests
-        run: cargo test --workspace --locked
+        run: make test
 
       # FAT / exFAT (USB sticks): case-insensitive names, no hard links, 4 GiB file limit
       - name: Tests on FAT and exFAT
@@ -55,20 +56,17 @@ jobs:
             cargo test -p wincom-core --test fat --locked -- --nocapture
 
   audit:
-    name: Formatting and known vulnerabilities
+    name: Known vulnerabilities
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup toolchain install stable --profile minimal
           rustup default stable
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Formatting
-        run: cargo fmt --all --check
 
       # dependencies with security advisories (https://rustsec.org)
       - name: Known vulnerabilities

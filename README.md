@@ -16,10 +16,10 @@ Fast, simple two-panel file manager in Rust (egui). Inspired by Total Commander 
 Linux only; no network, no plugins, English only.
 See [how it compares to Double Commander and Total Commander](COMPARISON.md).
 
-    cargo run --release -p wincom
+    make run
 
 Layout: `crates/core` (listing, sorting, file operations, watcher, config - no UI) and `crates/app` (egui UI).
-Run `make help` for build targets: `build`, `run`, `test`, `test-fat` (FAT/exFAT tests on loop-mounted images, needs sudo), `check`, `lint`, `fmt`, `clean`, `install`/`uninstall`, `reset-config`.
+Run `make help` for build targets: `build`, `run`, `test`, `lint`, `check` (lint and test, like CI), `test-fat` (FAT/exFAT tests on loop-mounted images, needs sudo), `fmt`, `clean`, `install`/`uninstall`, `reset-config`.
 
 ## Config (`~/.config/wincom/`)
 Settings live in `~/.config/wincom/config.json`. **Settings -> Edit settings (config.json)...** opens it in your `editor`, and
@@ -40,7 +40,7 @@ The size of the window is remembered for the next start.
 
 ## Install and start at login
 - `make install` installs the binary, a desktop entry (so wincom appears in the application menu and can open folders) and the icon
-  into `~/.local` (`make install PREFIX=/usr/local` for system-wide, `DESTDIR=` for packaging); `make uninstall` removes them and the autostart entry.
+  into `~/.local` (`make build && sudo make install PREFIX=/usr/local` for system-wide, `DESTDIR=` for packaging); `make uninstall` removes them and the autostart entry.
   `make validate` checks the desktop file. Make sure `~/.local/bin` is in your `PATH`.
 - **Start at login**: Show -> *Start at login (in tray)* (checkbox; also bindable as the `toggle_autostart` action) writes / removes
   `~/.config/autostart/wincom.desktop`, which runs `wincom --hidden`. At login wincom then sits in the tray; click the tray icon to open it.
