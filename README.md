@@ -22,7 +22,7 @@ Layout: `crates/core` (listing, sorting, file operations, watcher, config - no U
 Run `make help` for build targets: `build`, `run`, `test`, `lint`, `check` (lint and test, like CI), `test-fat` (FAT/exFAT tests on loop-mounted images, needs sudo), `fmt`, `clean`, `install`/`uninstall`, `reset-config`.
 
 ## Config (`~/.config/wincom/`)
-Settings live in `~/.config/wincom/config.json`. **Settings -> Edit settings (config.json)...** opens it in your `editor`, and
+Settings live in `~/.config/wincom/config.toml`. **Settings -> Edit settings (config.toml)...** opens it in your `editor`, and
 **Settings -> Reload settings** applies it without a restart. Every option (theme, editor/viewer, terminal, toolbar, keys, ...)
 is listed and explained in [SETTINGS.md](SETTINGS.md).
 
@@ -32,11 +32,11 @@ All default keys (Total Commander / Double Commander style) are listed in [SHORT
 ## Command-line options and single instance
     wincom [OPTIONS] [PATH]...        -l/--left DIR   -r/--right DIR   --hidden   -V/--version   -h/--help
 Every PATH opens as a new tab in the active panel (a file path opens its folder with the cursor on the file; an already open folder just gets focus).
-`-l` / `-r` target a specific panel. With `"single_instance": true` (default) a second `wincom ...` hands its folders to the running window
+`-l` / `-r` target a specific panel. With `single_instance = true` (default) a second `wincom ...` hands its folders to the running window
 (brought to the front, also from the tray) and exits; a stale socket from a crashed instance is detected and replaced.
 The size of the window is remembered for the next start.
 
-`--hidden` starts minimized to the tray (needs `"tray": true`; without a tray the window is shown normally).
+`--hidden` starts minimized to the tray (needs `tray = true`; without a tray the window is shown normally).
 
 ## Install and start at login
 - `make install` installs the binary, a desktop entry (so wincom appears in the application menu and can open folders) and the icon
@@ -69,7 +69,7 @@ Opens in its own window; reads the file on demand, so any size opens instantly. 
 - **Encoding** (menu, or `E` = next): auto-detected (UTF-8, UTF-16 with BOM, else Latin-1) and switchable to UTF-8, UTF-16 LE/BE, ISO-8859-1/2/15,
   Windows-1250/1251/1252, KOI8-R. The current one is shown in the status bar. Files with NUL bytes open in hex.
 - **Follow** (`F`, View menu): like `tail -f` - stays at the end while the file grows; scrolling up stops it. Handles truncated / rotated files.
-Set `"internal_viewer": false` in config.json to use the external `viewer` command instead.
+Set `internal_viewer = false` in config.toml to use the external `viewer` command instead.
 
 ## Archives
 ZIP, 7z, tar (plain, `.gz`, `.bz2`, `.xz`, `.zst`) and RAR open like folders: **Enter** on `backup.zip` / `logs.tar.xz` / `x.7z`
@@ -98,7 +98,7 @@ archive) opens any of them as an archive. The format is recognised by the file's
   normal operation (progress, cancel, "Add to queue (F2)"); the archive appears only when it is complete, and an
   existing name gets the usual question. Folders are packed with everything in them, symlinks as links, empty
   folders kept. (Cinnamon / GNOME take Alt+F5 for "unmaximize" by default: free it in the
-  desktop's keyboard settings, or bind `pack` to another key in config.json.)
+  desktop's keyboard settings, or bind `pack` to another key in config.toml.)
 - **RAR** is read through 7-Zip: it needs the `7zz` or `7z` command with RAR support installed (for example the
   `7zip` package; the old `p7zip` needs its RAR plugin). Without it, opening a RAR says so - everything else works
   as before. Extracting from a RAR first unpacks the chosen entries into a private temporary folder, so it briefly
@@ -138,13 +138,13 @@ archive) opens any of them as an archive. The format is recognised by the file's
   Without a tray the window's close button follows the same rules.
 
 ## System tray and quick search
-- **Tray** (`"tray": true`): a tray icon (StatusNotifierItem - KDE, Cinnamon, XFCE, GNOME with AppIndicator). The window's close
+- **Tray** (`tray = true`): a tray icon (StatusNotifierItem - KDE, Cinnamon, XFCE, GNOME with AppIndicator). The window's close
   button hides the window to the tray; click the icon to show/hide it, or use its menu. **F10 / File → Exit / tray → Quit** really quit.
   If the desktop has no tray host, the close button simply exits. The hidden window comes back by itself when an operation
   has a question or a problem to report, or when the tray icon disappears.
   On Wayland a window cannot be hidden, so with the tray on wincom runs through XWayland there; without XWayland the
   close button exits.
-- **Quick search** (`"quick_search_letters": true`): just type letters to jump to the first file/folder starting with them (case-insensitive).
+- **Quick search** (`quick_search_letters = true`): just type letters to jump to the first file/folder starting with them (case-insensitive).
   Keep typing to refine, ↑/↓ for the next/previous match, Enter opens, Esc cancels; the bar turns red when nothing matches.
   With the option off, only `Ctrl+S` starts quick search.
 

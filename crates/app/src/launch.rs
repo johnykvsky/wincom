@@ -70,7 +70,7 @@ pub(super) fn spawn_argv(argv: &[String], dir: &Path) -> std::io::Result<()> {
 }
 
 pub(super) const NO_TERMINAL: &str =
-    "no terminal emulator found: set \"terminal_open\" / \"terminal_run\" in config.json";
+    "no terminal emulator found: set \"terminal_open\" / \"terminal_run\" in config.toml";
 
 pub(super) fn find_terminal() -> Option<String> {
     let path = std::env::var_os("PATH")?;

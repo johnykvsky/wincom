@@ -211,11 +211,11 @@ impl Keymap {
     }
 }
 
-/// Explains a key binding in config.json whose action does not exist (e.g. left over from an older version).
+/// Explains a key binding in config.toml whose action does not exist (e.g. left over from an older version).
 fn unknown_action_msg(key: &str, action: &str) -> String {
-    let path = wincom_core::config::config_dir().join("config.json");
+    let path = wincom_core::config::config_path();
     format!(
-        "Invalid setting in {}, section \"keys\":\n  \"{key}\": \"{action}\"\n\"{action}\" is not a known action, so this key binding is ignored.\nRemove the line or change it to a valid action name.",
+        "Invalid setting in {}, section \"keys\":\n  \"{key}\" = \"{action}\"\n\"{action}\" is not a known action, so this key binding is ignored.\nRemove the line or change it to a valid action name.",
         path.display()
     )
 }
@@ -248,7 +248,7 @@ pub fn combo(key: Key, m: &Modifiers) -> String {
 mod tests {
     use super::*;
 
-    /// The warning must say that it is about config.json and which line is wrong.
+    /// The warning must say that it is about config.toml and which line is wrong.
     #[test]
     fn unknown_action_is_reported_as_a_config_problem() {
         let mut keys = std::collections::BTreeMap::new();
@@ -257,8 +257,8 @@ mod tests {
         let (map, warn) = Keymap::new(&keys);
         assert_eq!(warn.len(), 1);
         let w = &warn[0];
-        assert!(w.contains("config.json") && w.contains("\"keys\""), "{w}");
-        assert!(w.contains("\"Ctrl+Enter\": \"name_to_cmdline\""), "{w}");
+        assert!(w.contains("config.toml") && w.contains("\"keys\""), "{w}");
+        assert!(w.contains("\"Ctrl+Enter\" = \"name_to_cmdline\""), "{w}");
         assert!(w.contains("ignored"), "{w}");
         assert!(map.by_key.contains_key("f5"), "valid bindings still work");
     }

@@ -1,5 +1,5 @@
 //! The toolbar under the menu: icon buttons for actions, a drives menu and separators, as listed in
-//! config.json's "toolbar". Icons come from the Phosphor icon font (`egui-phosphor`), so they are sharp at any
+//! config.toml's "toolbar". Icons come from the Phosphor icon font (`egui-phosphor`), so they are sharp at any
 //! size and take the theme's text colour.
 use super::*;
 use egui_phosphor::regular as ph;
@@ -31,7 +31,7 @@ pub(super) fn check(cfg: &Config) -> Vec<String> {
     if bad.is_empty() {
         return vec![];
     }
-    let path = wincom_core::config::config_dir().join("config.json");
+    let path = wincom_core::config::config_path();
     vec![format!(
         "Invalid setting in {}, section \"toolbar\":\n  {}\n{} not a known action (or \"drives\", \"|\"), so the toolbar leaves {} out.",
         path.display(),

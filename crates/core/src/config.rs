@@ -2,6 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// The settings file in [`config_dir`].
+pub const CONFIG_FILE: &str = "config.toml";
+/// The settings file of versions up to 0.0.19, converted once to [`CONFIG_FILE`].
+const OLD_CONFIG_FILE: &str = "config.json";
+
 /// Default command that opens a file or folder with the desktop's default application.
 pub const OPEN_CMD: &str = "xdg-open";
 
@@ -149,7 +154,7 @@ pub fn default_keys() -> BTreeMap<String, String> {
         ("Alt+Enter", "properties"),
         ("Alt+F7", "search"),
         // Total Commander's keys. Cinnamon, GNOME and others take Alt+F5 for "unmaximize window" by default:
-        // free it in the desktop's keyboard settings, or bind "pack" to another key in config.json
+        // free it in the desktop's keyboard settings, or bind "pack" to another key in config.toml
         ("Shift+F5", "copy_here"),
         ("Alt+F5", "pack"),
         ("Ctrl+M", "multi_rename"),
@@ -205,8 +210,12 @@ pub fn config_dir() -> PathBuf {
         .join("wincom")
 }
 
+pub fn config_path() -> PathBuf {
+    config_dir().join(CONFIG_FILE)
+}
+
 impl Config {
-    /// Loads `config.json`; writes defaults if missing. User keys are merged over the defaults.
+    /// Loads `config.toml`; writes defaults if missing. User keys are merged over the defaults.
     pub fn load() -> (Config, Option<String>) {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(dir.join("themes"));
@@ -216,7 +225,7 @@ impl Config {
                 let _ = std::fs::write(p, t);
             }
         }
-        Self::load_from(&dir.join("config.json"))
+        Self::load_from(&dir.join(CONFIG_FILE))
     }
 
     /// [`Config::load`] for a given file. Problems give the defaults plus a warning; only a missing file is
@@ -224,25 +233,61 @@ impl Config {
     pub fn load_from(path: &Path) -> (Config, Option<String>) {
         match std::fs::read_to_string(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let old = path.with_file_name(OLD_CONFIG_FILE);
+                if old.exists() {
+                    return Self::migrate(&old, path);
+                }
                 let c = Config::default();
                 let _ = crate::fsx::write_atomic(
                     path,
-                    serde_json::to_string_pretty(&c).unwrap().as_bytes(),
+                    toml_edit::ser::to_string_pretty(&c).unwrap().as_bytes(),
                 );
                 (c, None)
             }
             Err(e) => (
                 Config::default(),
-                Some(format!("config.json: {e}\nUsing defaults.")),
+                Some(format!("{CONFIG_FILE}: {e}\nUsing defaults.")),
             ),
             Ok(s) => match Self::parse(&s) {
                 Ok(c) => (c, None),
                 Err(e) => (
                     Config::default(),
-                    Some(format!("config.json: {e}\nUsing defaults.")),
+                    Some(format!("{CONFIG_FILE}: {e}\nUsing defaults.")),
                 ),
             },
         }
+    }
+
+    /// Writes the settings of an old `config.json` to `path` and says so. The old file stays as a backup.
+    fn migrate(old: &Path, path: &Path) -> (Config, Option<String>) {
+        let converted = std::fs::read_to_string(old)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                let (toml, dropped) = json_to_toml(&json)?;
+                let cfg = Self::parse(&toml).map_err(|e| e.to_string())?;
+                Ok((cfg, toml, dropped))
+            });
+        let (cfg, toml, dropped) = match converted {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!(
+                    "{}: {e}\nIt could not be converted to {CONFIG_FILE}. Using defaults.",
+                    old.display()
+                );
+                return (Config::default(), Some(msg));
+            }
+        };
+        let mut msg = match crate::fsx::write_atomic(path, toml.as_bytes()) {
+            Ok(()) => format!(
+                "Your settings are now in {}.\nThe old {OLD_CONFIG_FILE} is no longer used and was left as a backup.",
+                path.display()
+            ),
+            Err(e) => format!("{}: {e}\nStill using {OLD_CONFIG_FILE}.", path.display()),
+        };
+        if !dropped.is_empty() {
+            msg += &format!("\nUnknown settings left out: {}.", dropped.join(", "));
+        }
+        (cfg, Some(msg))
     }
 
     /// For "Reload settings": the file must be readable and valid, otherwise the error is returned and the
@@ -252,8 +297,8 @@ impl Config {
         Self::parse(&s).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    fn parse(s: &str) -> Result<Config, serde_json::Error> {
-        let mut c = serde_json::from_str::<Config>(s)?;
+    fn parse(s: &str) -> Result<Config, toml_edit::de::Error> {
+        let mut c = toml_edit::de::from_str::<Config>(s)?;
         let mut keys = default_keys();
         keys.extend(std::mem::take(&mut c.keys));
         keys.retain(|_, v| !v.is_empty());
@@ -261,10 +306,10 @@ impl Config {
         Ok(c)
     }
 
-    /// Sets one boolean key in config.json by editing the text in place, so comments-free hand edits
-    /// (key order, unbound keys, formatting) are preserved. The error says why it could not be saved.
+    /// Sets one boolean key in config.toml. Comments, key order and formatting of the file are kept.
+    /// The error says why it could not be saved.
     pub fn set_bool(key: &str, val: bool) -> Result<(), String> {
-        Self::set_bool_at(&config_dir().join("config.json"), key, val)
+        Self::set_bool_at(&config_path(), key, val)
     }
 
     /// [`Config::set_bool`] for a given file.
@@ -272,41 +317,59 @@ impl Config {
         Self::set_value_at(path, key, val.into())
     }
 
-    /// Sets one string key in config.json, like [`Config::set_bool`].
+    /// Sets one string key in config.toml, like [`Config::set_bool`].
     pub fn set_string(key: &str, val: &str) -> Result<(), String> {
-        Self::set_value_at(&config_dir().join("config.json"), key, val.into())
+        Self::set_value_at(&config_path(), key, val.into())
     }
 
-    fn set_value_at(path: &Path, key: &str, val: serde_json::Value) -> Result<(), String> {
+    fn set_value_at(path: &Path, key: &str, mut val: toml_edit::Value) -> Result<(), String> {
         let fail = |e: String| format!("{}: {e}", path.display());
         // a file that cannot be read now (permissions, I/O error) must not be replaced by a one-key file
         let txt = match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // a new file here would hide the old settings for good
+                if path.with_file_name(OLD_CONFIG_FILE).exists() {
+                    return Err(fail(format!("{OLD_CONFIG_FILE} is not converted yet")));
+                }
+                String::new()
+            }
             Err(e) => return Err(fail(e.to_string())),
         };
-        let mut want: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(&txt).map_err(|e| fail(e.to_string()))?;
-        let new = set_value_text(&txt, key, &val.to_string());
-        // the edit works on the text: make sure that it changed this key and nothing else
-        want.insert(key.into(), val);
-        match new {
-            Some(new)
-                if serde_json::from_str(&new)
-                    .is_ok_and(|v: serde_json::Map<String, serde_json::Value>| v == want) =>
-            {
-                crate::fsx::write_atomic(path, new.as_bytes()).map_err(|e| fail(e.to_string()))
+        let mut doc: toml_edit::DocumentMut = txt
+            .parse()
+            .map_err(|e: toml_edit::TomlError| fail(e.to_string()))?;
+        match doc.get_mut(key) {
+            Some(toml_edit::Item::Value(old)) => {
+                *val.decor_mut() = old.decor().clone(); // a comment behind the value
+                *old = val;
             }
-            _ => Err(fail(format!("cannot set \"{key}\"; please edit the file"))),
+            Some(_) => return Err(fail(format!("cannot set \"{key}\"; please edit the file"))),
+            None => {
+                doc.insert(key, toml_edit::Item::Value(val));
+            }
         }
+        crate::fsx::write_atomic(path, doc.to_string().as_bytes()).map_err(|e| fail(e.to_string()))
     }
+}
 
-    pub fn save(&self) {
-        let _ = crate::fsx::write_atomic(
-            &config_dir().join("config.json"),
-            serde_json::to_string_pretty(self).unwrap().as_bytes(),
-        );
-    }
+/// Converts the text of an old config.json. Only settings that are in it are written, so the others keep
+/// following the defaults. Also returns the names of unknown settings, which are left out.
+fn json_to_toml(json: &str) -> Result<(String, Vec<String>), String> {
+    let given: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let cfg: Config = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let text = toml_edit::ser::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+    let dropped = given
+        .keys()
+        .filter(|k| !doc.contains_key(k))
+        .cloned()
+        .collect();
+    doc.retain(|k, _| given.contains_key(k));
+    Ok((doc.to_string(), dropped))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -535,86 +598,60 @@ impl State {
     }
 }
 
-/// Length of the JSON scalar (string, bool, number, null) at the start of `s`.
-fn scalar_len(s: &str) -> usize {
-    if let Some(body) = s.strip_prefix('"') {
-        let mut escaped = false;
-        for (i, c) in body.char_indices() {
-            match c {
-                _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '"' => return i + 2,
-                _ => {}
-            }
-        }
-        s.len()
-    } else {
-        s.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')))
-            .unwrap_or(s.len())
-    }
-}
-
-/// Returns `txt` with `key` set to the JSON scalar `json` (replaced in place, or inserted at the top).
-pub fn set_value_text(txt: &str, key: &str, json: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    match txt.find(&pat) {
-        Some(i) => {
-            let after = i + pat.len();
-            let vstart = after + txt[after..].find(':')? + 1;
-            let rest = &txt[vstart..];
-            let ws = rest.len() - rest.trim_start().len();
-            let vlen = scalar_len(&rest[ws..]);
-            Some(format!(
-                "{} {}{}",
-                &txt[..vstart],
-                json,
-                &txt[vstart + ws + vlen..]
-            ))
-        }
-        None => txt.find('{').map(|i| {
-            let rest = &txt[i + 1..];
-            // no trailing comma when the object is empty
-            let comma = if rest.trim_start().starts_with('}') {
-                ""
-            } else {
-                ","
-            };
-            format!("{}\n  \"{key}\": {json}{comma}{rest}", &txt[..=i])
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn set_bool_in_place() {
-        let t = "{\n  \"theme\": \"dark\",\n  \"show_hidden\": false,\n  \"x\": 1\n}";
-        let r = set_value_text(t, "show_hidden", "true").unwrap();
-        assert_eq!(
-            r,
-            "{\n  \"theme\": \"dark\",\n  \"show_hidden\":  true,\n  \"x\": 1\n}"
-                .replace(":  true", ": true")
-        );
-        assert!(serde_json::from_str::<serde_json::Value>(&r).is_ok());
-        let r2 = set_value_text("{\n  \"a\": 1\n}", "show_hidden", "true").unwrap();
-        assert!(
-            serde_json::from_str::<serde_json::Value>(&r2).unwrap()["show_hidden"]
-                .as_bool()
-                .unwrap()
-        );
+    fn setting_a_value_keeps_comments_and_order() {
+        let d = tmp("inplace");
+        let p = d.join("config.toml");
+        let text = "# mine\ntheme = \"dark\" # at night\nshow_hidden = false\n\n# my keys\n[keys]\nF2 = \"rename\"\n";
+        std::fs::write(&p, text).unwrap();
+        Config::set_value_at(&p, "theme", "light".into()).unwrap();
+        let want = text.replace("\"dark\"", "\"light\"");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), want);
+        // a new key must not end up in [keys]
+        Config::set_bool_at(&p, "tray", false).unwrap();
+        let c = Config::reload_from(&p).unwrap();
+        assert!(!c.tray);
+        assert!(!c.keys.contains_key("tray"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn set_string_in_place_and_into_an_empty_object() {
-        let t = "{\n  \"theme\": \"da\\\"rk\",\n  \"x\": 1\n}";
-        let r = set_value_text(t, "theme", "\"light\"").unwrap();
-        let v: serde_json::Value = serde_json::from_str(&r).unwrap();
-        assert_eq!(v["theme"], "light");
-        assert_eq!(v["x"], 1);
-        let r = set_value_text("{}", "theme", "\"light\"").unwrap();
-        let v: serde_json::Value = serde_json::from_str(&r).unwrap();
-        assert_eq!(v["theme"], "light");
+    fn old_json_settings_are_converted() {
+        let d = tmp("migrate");
+        let (old, p) = (d.join("config.json"), d.join("config.toml"));
+        let json = r#"{ "editor": "'/a b/ed' \"x\"", "show_hidden": true, "gone": 1, "toolbar": [],
+            "keys": { "Alt+F4": "", "F8": "", "F5": "move" },
+            "buttons": [{ "label": "F3 View", "action": "view" }], "terminal_run": ["sh", "{cmd}"] }"#;
+        std::fs::write(&old, json).unwrap();
+        let (c, msg) = Config::load_from(&p);
+        assert!(msg.unwrap().contains("left out: gone"));
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), json, "a backup");
+        assert_eq!(c.editor, "'/a b/ed' \"x\"");
+        assert!(c.show_hidden && c.toolbar.is_empty());
+        assert_eq!(c.terminal_run, ["sh", "{cmd}"]);
+        assert_eq!((c.buttons.len(), &*c.buttons[0].action), (1, "view"));
+        assert_eq!(c.keys["F5"], "move");
+        assert!(!c.keys.contains_key("F8"), "an unbound key stays unbound");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("hotlist"), "only what was set: {text}");
+        let (again, msg) = Config::load_from(&p);
+        assert!(msg.is_none(), "converted only once");
+        assert_eq!(again.keys, c.keys);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn broken_json_settings_are_reported_and_not_hidden() {
+        let d = tmp("migrate_broken");
+        let p = d.join("config.toml");
+        std::fs::write(d.join("config.json"), "{ oops").unwrap();
+        assert!(Config::load_from(&p).1.unwrap().contains("Using defaults"));
+        assert!(Config::set_bool_at(&p, "show_hidden", true).is_err());
+        assert!(!p.exists(), "the next start tries again");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn tmp(n: &str) -> std::path::PathBuf {
@@ -627,7 +664,7 @@ mod tests {
     #[test]
     fn missing_config_is_created_with_defaults() {
         let d = tmp("new");
-        let p = d.join("config.json");
+        let p = d.join("config.toml");
         let (c, w) = Config::load_from(&p);
         assert!(w.is_none());
         assert!(c.confirm_delete);
@@ -638,8 +675,8 @@ mod tests {
     #[test]
     fn broken_config_is_reported_and_never_replaced() {
         let d = tmp("broken");
-        let p = d.join("config.json");
-        let text = "{ \"theme\": \"dark\", oops }";
+        let p = d.join("config.toml");
+        let text = "theme = \"dark\"\noops";
         std::fs::write(&p, text).unwrap();
         let (c, w) = Config::load_from(&p);
         assert!(w.unwrap().contains("Using defaults"));
@@ -663,8 +700,8 @@ mod tests {
             return;
         }
         let d = tmp("unreadable");
-        let p = d.join("config.json");
-        std::fs::write(&p, "{ \"show_hidden\": true, \"theme\": \"light\" }").unwrap();
+        let p = d.join("config.toml");
+        std::fs::write(&p, "show_hidden = true\ntheme = \"light\"\n").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
         let (_, w) = Config::load_from(&p);
         assert!(w.is_some());
@@ -673,7 +710,7 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
             std::fs::read_to_string(&p).unwrap(),
-            "{ \"show_hidden\": true, \"theme\": \"light\" }",
+            "show_hidden = true\ntheme = \"light\"\n",
             "not replaced by a one-key file"
         );
         let _ = std::fs::remove_dir_all(&d);
@@ -682,11 +719,14 @@ mod tests {
     #[test]
     fn a_setting_is_never_written_into_another_key() {
         let d = tmp("wrongkey");
-        let p = d.join("config.json");
-        let text = r#"{ "hotlist": ["theme"], "keys": { "F2": "rename" }, "theme": "dark" }"#;
+        let p = d.join("config.toml");
+        let text = "hotlist = [\"theme\"]\n[keys]\ntheme = \"rename\"\n";
         std::fs::write(&p, text).unwrap();
-        assert!(Config::set_value_at(&p, "theme", "light".into()).is_err());
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        Config::set_value_at(&p, "theme", "light".into()).unwrap();
+        let c = Config::reload_from(&p).unwrap();
+        assert_eq!((&*c.theme, &*c.keys["theme"]), ("light", "rename"));
+        assert_eq!(c.hotlist, ["theme"]);
+        assert!(Config::set_value_at(&p, "keys", "x".into()).is_err());
         std::fs::remove_file(&p).unwrap();
         Config::set_value_at(&p, "theme", "light".into()).unwrap();
         assert_eq!(Config::reload_from(&p).unwrap().theme, "light");
@@ -721,12 +761,8 @@ mod tests {
     #[test]
     fn set_bool_keeps_the_rest_of_the_file() {
         let d = tmp("setbool");
-        let p = d.join("config.json");
-        std::fs::write(
-            &p,
-            "{\n  \"hotlist\": [\"/x\"],\n  \"show_hidden\": false\n}",
-        )
-        .unwrap();
+        let p = d.join("config.toml");
+        std::fs::write(&p, "hotlist = [\"/x\"]\nshow_hidden = false\n").unwrap();
         Config::set_bool_at(&p, "show_hidden", true).unwrap();
         let c = Config::reload_from(&p).unwrap();
         assert!(c.show_hidden);
@@ -736,14 +772,14 @@ mod tests {
             default_toolbar(),
             "a config without \"toolbar\" gets the default"
         );
-        let c = Config::parse("{ \"toolbar\": [] }").unwrap();
+        let c = Config::parse("toolbar = []").unwrap();
         assert!(c.toolbar.is_empty(), "an empty list hides the toolbar");
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn user_keys_are_merged_and_empty_ones_unbind() {
-        let c = Config::parse("{ \"keys\": { \"F5\": \"move\", \"Alt+F4\": \"\" } }").unwrap();
+        let c = Config::parse("[keys]\nF5 = \"move\"\n\"Alt+F4\" = \"\"\n").unwrap();
         assert_eq!(c.keys.get("F5").map(String::as_str), Some("move"));
         assert!(!c.keys.contains_key("Alt+F4"));
         assert!(c.keys.contains_key("F6"), "defaults stay");

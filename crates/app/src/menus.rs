@@ -167,7 +167,7 @@ impl App {
                 item(
                     ui,
                     &mut pick,
-                    "Edit settings (config.json)...",
+                    "Edit settings (config.toml)...",
                     Action::Settings,
                 );
                 item(ui, &mut pick, "Reload settings", Action::ReloadSettings);

@@ -16,13 +16,13 @@ against your version before relying on a detail.
 | Plugins | none, by design | WCX / WDX / WFX / WLX | WCX / WDX / WFX / WLX |
 | Languages | English only | many translations | many translations |
 | Network (FTP, SFTP, SMB) | none, by design | via plugins | built-in FTP, plugins for more |
-| Configuration | JSON files, hand-edited | GUI settings dialogs plus XML | GUI settings plus INI files |
+| Configuration | TOML file, hand-edited | GUI settings dialogs plus XML | GUI settings plus INI files |
 | Install size / startup | one binary, very fast start | larger, slower start | small, fast |
 
 ## What wincom has in common with both
 
 - Two panels, tabs per panel, function-key bar (F3 view, F5 copy, F6 move, F7 new folder, F8 delete).
-- Total Commander default hotkeys, rebindable in `config.json`.
+- Total Commander default hotkeys, rebindable in `config.toml`.
 - Quick search, selection by mask (`+`, `-`, `*`), Insert/Space selection.
 - Multi-rename tool (`Ctrl+M`) with `[N]`, `[E]`, `[C]` style masks and a live preview.
 - Search window (`Alt+F7`) by name, content and size.
@@ -33,7 +33,7 @@ against your version before relying on a detail.
 
 ## Where wincom does it differently
 
-- **Config is JSON in `~/.config/wincom/`.** There is no settings dialog. Everything is documented in the README.
+- **Config is TOML in `~/.config/wincom/`.** There is no settings dialog. Everything is documented in the README.
 - **No built-in editor.** F4 opens the file in your own editor and this is a permanent decision.
 - **Live updates through inotify.** Panels refresh as files change, with no polling and no manual refresh.
 - **Background loading.** A huge folder loads on a worker thread, so the window never freezes.
@@ -75,6 +75,6 @@ These exist in Double Commander, Total Commander or both and are missing from wi
 
 ## When to pick which
 
-- **wincom**: you want a fast, light two-panel manager on Linux with the Total Commander keys, and you are happy to edit a JSON file.
+- **wincom**: you want a fast, light two-panel manager on Linux with the Total Commander keys, and you are happy to edit a TOML file.
 - **Double Commander**: you need archives, synchronization, plugins, a settings GUI or other operating systems.
 - **Total Commander**: you work on Windows, or you depend on its plugin ecosystem and built-in FTP.

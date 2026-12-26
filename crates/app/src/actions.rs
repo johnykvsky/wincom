@@ -253,7 +253,7 @@ impl App {
             Action::Hotlist => self.modal = Some(Modal::Hotlist(0)),
             Action::Terminal => self.open_terminal(),
             Action::Settings => {
-                let path = wincom_core::config::config_dir().join("config.json");
+                let path = wincom_core::config::config_path();
                 let editor = self.cfg.editor.clone();
                 if let Err(e) = self.run_tool(&editor, &path) {
                     self.msg(
@@ -268,7 +268,7 @@ impl App {
             Action::ReloadSettings => self.reload_settings(),
             Action::SettingsFolder => {
                 let dir = wincom_core::config::config_dir();
-                self.go(dir, Some("config.json".into()));
+                self.go(dir, Some(wincom_core::config::CONFIG_FILE.into()));
             }
             Action::ThemeLight => self.set_theme("light"),
             Action::ThemeDark => self.set_theme("dark"),
@@ -626,9 +626,9 @@ impl App {
         }
     }
 
-    /// Reads config.json again and applies it: keys, theme, hidden files, viewer / editor / terminal commands.
+    /// Reads config.toml again and applies it: keys, theme, hidden files, viewer / editor / terminal commands.
     pub(super) fn reload_settings(&mut self) {
-        let path = wincom_core::config::config_dir().join("config.json");
+        let path = wincom_core::config::config_path();
         // keep the settings in use rather than falling back to defaults because of a typo
         let cfg = match Config::reload_from(&path) {
             Ok(c) => c,

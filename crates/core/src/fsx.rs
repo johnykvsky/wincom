@@ -167,7 +167,7 @@ pub fn max_file_size(dir: &Path) -> Option<u64> {
 }
 
 /// Writes `data` to `path` atomically: a crash leaves either the old or the new content, never a cut-off file.
-/// A symlink at `path` (e.g. a dotfiles manager's link to config.json) is kept and its target is written instead.
+/// A symlink at `path` (e.g. a dotfiles manager's link to config.toml) is kept and its target is written instead.
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let real = match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path)?,
