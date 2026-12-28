@@ -16,6 +16,16 @@ Fast, simple two-panel file manager in Rust (egui). Inspired by Total Commander 
 Linux only; no network, no plugins, English only.
 See [how it compares to Double Commander and Total Commander](COMPARISON.md).
 
+## Download
+[Releases](https://github.com/johnykvsky/wincom/releases) have a build for x86-64, made on Ubuntu 24.04: it needs glibc 2.39
+or newer, and OpenGL. To install it for the current user, with `~/.local/bin` in your `PATH`:
+
+    tar -xzf wincom-*-linux-x86_64.tar.gz -C ~/.local --strip-components=1
+    update-desktop-database ~/.local/share/applications
+
+## Build
+Needs Rust 1.95 or newer and `make`.
+
     make run
 
 Layout: `crates/core` (listing, sorting, file operations, watcher, config - no UI) and `crates/app` (egui UI).
