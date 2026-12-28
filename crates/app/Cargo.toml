@@ -15,7 +15,7 @@ raw-window-handle = "0.6"
 x11rb = "0.14"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }
 # the tray icon, and the desktop's light / dark setting
-zbus = { version = "6.8", default-features = false, features = ["default-rt", "service"] }
+zbus = { version = "6.9", default-features = false, features = ["default-rt", "service"] }
 # same version eframe uses: to ask for X11, where a window can hide in the tray
 winit = { version = "0.30", default-features = false, features = ["x11"] }
 
