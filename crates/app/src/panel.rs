@@ -340,6 +340,18 @@ impl Tab {
         self.loading = Some(Loading { rx, keep, from }); // replaces (and so abandons) any older load
     }
 
+    /// Pretends that a load is running, for as long as the result is kept.
+    #[cfg(test)]
+    pub fn fake_load(&mut self) -> std::sync::mpsc::Sender<Loaded> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.loading = Some(Loading {
+            rx,
+            keep: None,
+            from: None,
+        });
+        tx
+    }
+
     /// Waits until `deadline` for a running load, so that quick ones show up without a "Loading..." flash.
     pub fn wait_load(&mut self, deadline: Instant) {
         let Some(j) = &self.loading else { return };
@@ -1592,12 +1604,7 @@ mod tests {
             t.poll_load(false);
         }
         // pretend a slow load is running
-        let (tx, rx) = std::sync::mpsc::channel();
-        t.loading = Some(Loading {
-            rx,
-            keep: None,
-            from: None,
-        });
+        let tx = t.fake_load();
         std::fs::write(d.join("new"), "x").unwrap();
         t.refresh(false);
         t.refresh(false);

@@ -912,6 +912,14 @@ impl App {
         }
     }
 
+    /// While a folder loads, looks again soon whether it is ready.
+    fn wake_for_loads(&self, ctx: &egui::Context) {
+        let mut tabs = self.panels.iter().flat_map(|p| &p.tabs);
+        if tabs.any(|t| t.loading.is_some()) {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    }
+
     /// Finished background loads, and live updates from inotify (throttled to one reload per 200 ms).
     fn poll_fs(&mut self, ctx: &egui::Context) {
         let h = self.cfg.show_hidden;
@@ -1029,22 +1037,17 @@ impl eframe::App for App {
         }
         self.check_hidden(ctx);
         self.follow_desktop_theme();
-        let loading = self
-            .panels
-            .iter()
-            .any(|p| p.tabs.iter().any(|t| t.loading.is_some()));
         let busy = self
             .panels
             .iter()
             .any(|p| p.tabs.iter().any(|t| t.sizes_busy()));
         let ops_busy = self.queue.active();
-        ctx.request_repaint_after(Duration::from_millis(if loading {
-            30
-        } else if busy || ops_busy {
+        ctx.request_repaint_after(Duration::from_millis(if busy || ops_busy {
             100
         } else {
             1000
         }));
+        self.wake_for_loads(ctx);
         self.autosave();
     }
 
@@ -1262,6 +1265,8 @@ impl eframe::App for App {
         self.show_modal(&ctx, modal_enter);
         let (pal, size) = (&self.pal, self.theme.font.size);
         self.viewers.retain_mut(|v| !v.show(&ctx, pal, size));
+        // keys and clicks above may have opened a folder, after `logic` chose when to wake up
+        self.wake_for_loads(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

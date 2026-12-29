@@ -1374,3 +1374,42 @@ fn leaving_a_folder_shows_its_row_in_place() {
     assert!((middle - t.view_h / 2.0).abs() <= 1.0, "{middle}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A folder opened by a key or a click starts loading after `logic` has run. When the disk is slow, the window
+/// must still wake up soon to show it, not at the next once-a-second look.
+#[test]
+fn a_slow_folder_shows_up_as_soon_as_it_is_read() {
+    let d = tmp("slow_folder");
+    let ctx = egui::Context::default();
+    let (mut app, _commands) = app_in(&d, &ctx);
+    for p in &mut app.panels {
+        p.tabs = vec![loaded(&d)];
+        p.active = 0;
+    }
+    // one frame as eframe runs it; how long the window then sleeps
+    let frame = |app: &mut App, open: bool| {
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut load = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            eframe::App::logic(app, &ui.ctx().clone(), &mut frame);
+            if open {
+                load = Some(app.tab().fake_load());
+            }
+            eframe::App::ui(app, ui, &mut frame);
+        });
+        out.textures_delta.clear();
+        (
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            load,
+        )
+    };
+    let soon = Duration::from_millis(100);
+    let end = Instant::now() + Duration::from_secs(10);
+    while frame(&mut app, false).0 <= soon {
+        assert!(Instant::now() < end, "the idle window never sleeps");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (sleep, _load) = frame(&mut app, true);
+    assert!(sleep <= soon, "sleeps {sleep:?} while a folder loads");
+    let _ = std::fs::remove_dir_all(&d);
+}
