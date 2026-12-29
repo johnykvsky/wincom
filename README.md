@@ -150,7 +150,10 @@ archive) opens any of them as an archive. The format is recognised by the file's
 - **F5 / F6** then **OK** (Enter) runs the operation right away; **Add to queue** (button or **F2** in the dialog, also for delete) puts it in the queue.
   Queued operations run one after another, in order; operations started with Start run in parallel.
 - Operations never block the window: a progress strip under the panels shows the current one (progress, speed, time left, Pause / Cancel).
-  `Ctrl+Shift+Q` or **Queue...** opens the **Operations** window: pause/resume, cancel, **Start now**, move up/down, and **Hold queue**
+  Copying to a USB drive keeps pace with the drive, so speed and time left are real, and little is left to write after a cancel.
+  Cancel takes about a second at most, even when the drive hangs: the original stays, and the unfinished file is removed once the drive answers.
+  The icon at the right end of the toolbar is grey while nothing is going on; otherwise it shows how many operations there are.
+  `Ctrl+Shift+Q`, that icon or **Queue...** opens the **Operations** window: pause/resume, cancel, **Start now**, move up/down, and **Hold queue**
   (queued operations wait while it is on). A conflict (file exists) is asked when the operation reaches it.
 - Before copying or extracting, wincom checks that the destination has enough free space (a move on the same filesystem needs none);
   if not, it asks whether to continue anyway.

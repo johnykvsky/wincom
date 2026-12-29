@@ -8,6 +8,7 @@
 //! - folder symlinks in the source are copied as links, never followed (an existing one at the destination may be
 //!   merged into, after asking); folders are never copied into themselves, never deleted across mounts.
 use crate::fsx;
+use crate::writeback::{Target, Writeback};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -227,6 +228,8 @@ pub struct Progress {
     ask_failures: AtomicBool,
     decision: Mutex<Option<(Decision, bool)>>,
     cv: Condvar,
+    /// Used by the worker only.
+    writeback: Mutex<Writeback>,
 }
 
 impl Progress {
@@ -261,6 +264,7 @@ impl Progress {
             ask_failures: false.into(),
             decision: Mutex::new(None),
             cv: Condvar::new(),
+            writeback: Mutex::default(),
         }
     }
     /// For an operation with a user in front of it, who can answer every question.
@@ -292,6 +296,35 @@ impl Progress {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(msg);
+    }
+    fn writeback(&self) -> std::sync::MutexGuard<'_, Writeback> {
+        self.writeback.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Waits for the disk while too much is waiting to be written. `Err`: writing `current` failed; a failure of an
+    /// earlier file, already in its place, is noted.
+    fn keep_disk_close(&self, current: &Target) -> io::Result<()> {
+        let mut wb = self.writeback();
+        while wb.is_full() && !self.cancelled() {
+            match wb.wait_oldest() {
+                Err((of, e)) if of.is(current) => return Err(e),
+                Err((of, e)) => self.not_written(&of, &e),
+                Ok(()) => {}
+            }
+        }
+        Ok(())
+    }
+    /// Waits for all that is left, and closes the files.
+    fn finish_writeback(&self) {
+        let mut wb = self.writeback();
+        while !wb.is_empty() && !self.cancelled() {
+            if let Err((of, e)) = wb.wait_oldest() {
+                self.not_written(&of, &e);
+            }
+        }
+        wb.clear();
+    }
+    fn not_written(&self, of: &Target, e: &io::Error) {
+        self.err(format!("{}: the copy is damaged: {e}", of.name()));
     }
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
@@ -652,6 +685,7 @@ pub(crate) fn start_worker(
                 .unwrap_or("unknown");
             p2.err(format!("the operation stopped: internal error ({why})"));
         }
+        p2.finish_writeback();
         p2.finished.store(true, Relaxed);
     };
     // folder trees are walked recursively: a roomy stack makes even PATH_MAX-deep trees safe
@@ -1566,7 +1600,8 @@ fn try_copy_entry(
             fsx::sync_dir(d);
         }
     }
-    if remove_src {
+    // (cancelled while waiting for the disk: both are kept)
+    if remove_src && !p.cancelled() {
         // the copy is complete: only this step is tried again
         p.attempt(src, || fs::remove_file(src));
     }
@@ -1583,6 +1618,10 @@ pub(crate) fn place(
     p: &Progress,
 ) -> io::Result<bool> {
     loop {
+        // A cancel may have come while the disk was busy, perhaps long ago: nothing appears or is replaced after it.
+        if p.cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
         let r = if *replace {
             fs::rename(staged, &*dst)
         } else {
@@ -1690,7 +1729,27 @@ fn copy_xattrs(src: &Path, dst: &Path) {
 /// Copies what is left of `r` to `w`, counting it in `part`.
 fn copy_data(
     r: &fs::File,
+    w: &fs::File,
+    part: &mut Part,
+    md: &fs::Metadata,
+    p: &Progress,
+) -> io::Result<()> {
+    let name = p.current.lock().unwrap().clone();
+    let slow = p.writeback().target(w, &part.path, &name);
+    let r = copy_chunks(r, w, slow.as_ref(), part, md, p);
+    if let (Err(_), Some(slow)) = (&r, &slow) {
+        // this copy is reported by the caller. No file stays open while the user is asked: the drive may be gone.
+        p.writeback().forget(slow);
+        p.finish_writeback();
+    }
+    r
+}
+
+/// `slow`: the copy, when it must not get far ahead of the disk.
+fn copy_chunks(
+    r: &fs::File,
     mut w: &fs::File,
+    slow: Option<&Target>,
     part: &mut Part,
     md: &fs::Metadata,
     p: &Progress,
@@ -1709,8 +1768,14 @@ fn copy_data(
         if n == 0 {
             break;
         }
+        if let Some(slow) = slow {
+            p.writeback().add(slow, part.copied, n);
+        }
         part.copied += n;
         p.bytes_done.fetch_add(n, Relaxed);
+        if let Some(slow) = slow {
+            p.keep_disk_close(slow)?;
+        }
     }
     if part.copied < md.len() {
         return Err(io::Error::other(format!(
@@ -2802,6 +2867,71 @@ pub(crate) mod tests {
         let r = fs::File::open(d.join("small")).unwrap();
         let e = copy_data(&r, &w, &mut part, &before, &p).unwrap_err();
         assert!(e.to_string().contains("shorter"), "{e}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A worker may come back from a slow disk long after the cancel: it must not finish the job then.
+    #[test]
+    fn nothing_is_put_in_place_after_a_cancel() {
+        let d = tmp("latecancel");
+        fs::write(d.join("part"), "new").unwrap();
+        fs::write(d.join("old"), "old").unwrap();
+        let part = d.join("part");
+        let md = fs::metadata(&part).unwrap();
+        let p = Progress::new(Policy::Overwrite);
+        p.cancel.store(true, Relaxed);
+        for (name, mut replace) in [("old", true), ("free", false)] {
+            let o = Origin::of(&part, &md);
+            place(&part, &mut d.join(name), &mut replace, &o, &p).unwrap_err();
+        }
+        assert_eq!(fs::read_to_string(d.join("old")).unwrap(), "old");
+        assert!(!d.join("free").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// On a USB drive little may wait to be written, for big files as for many small ones, and nothing in the end.
+    #[test]
+    fn a_copy_to_usb_stays_close_to_the_disk() {
+        let d = tmp("usb");
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::create_dir_all(d.join("dst")).unwrap();
+        let big: Vec<u8> = (0..50u32 << 20).map(|i| (i >> 12) as u8).collect();
+        fs::write(d.join("src/big"), &big).unwrap();
+        for i in 0..100 {
+            fs::write(d.join(format!("src/{i}")), i.to_string()).unwrap();
+        }
+        let p = Progress::new(Policy::Skip);
+        p.writeback().pretend_usb(&d);
+        for e in fs::read_dir(d.join("src")).unwrap().flatten() {
+            let (src, dst) = (e.path(), d.join("dst").join(e.file_name()));
+            copy_entry(&src, &dst, &e.metadata().unwrap(), false, &p);
+            assert!(!p.writeback().is_empty(), "the limit is not in use");
+            assert!(!p.writeback().is_full());
+        }
+        p.finish_writeback();
+        assert!(p.writeback().is_empty());
+        assert!(p.errors.lock().unwrap().is_empty());
+        assert!(fs::read(d.join("dst/big")).unwrap() == big);
+        for i in 0..100 {
+            let copy = fs::read_to_string(d.join(format!("dst/{i}"))).unwrap();
+            assert_eq!(copy, i.to_string());
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A failed copy leaves no file open: the drive may have been pulled out.
+    #[test]
+    fn a_failed_copy_to_usb_waits_for_nothing() {
+        let d = tmp("usbfail");
+        fs::write(d.join("small"), "abc").unwrap();
+        fs::write(d.join("big"), "abcdefgh").unwrap();
+        let before = fs::metadata(d.join("big")).unwrap();
+        let p = Progress::new(Policy::Skip);
+        p.writeback().pretend_usb(&d);
+        let (mut part, w) = Part::create(d.join("out"), &before).unwrap();
+        let r = fs::File::open(d.join("small")).unwrap();
+        copy_data(&r, &w, &mut part, &before, &p).unwrap_err();
+        assert!(p.writeback().is_empty());
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -697,18 +697,19 @@ impl App {
         if self.stopping.is_some() {
             return; // already on the way out
         }
-        if self.queue.active() {
-            if !self.quit_warned {
-                self.quit_warned = true;
-                self.msg(
+        if self.queue.active() && !self.quit_warned {
+            self.quit_warned = true;
+            self.msg(
                     "Operations running",
                     "Copy/move/delete operations are still running. Quit again to cancel them and exit.\n\
                      Files already finished are kept; the one being written is removed."
                         .into(),
                 );
-                self.show_window(ctx); // it may be hidden or minimized
-                return;
-            }
+            self.show_window(ctx); // it may be hidden or minimized
+            return;
+        }
+        // also for cancelled ones that still wait for the disk
+        if self.queue.running() || self.queue.active() {
             self.queue.cancel_all();
             self.stopping = Some(Instant::now());
             self.msg("Quitting", "Stopping the running operations...".into());
@@ -1029,7 +1030,7 @@ impl eframe::App for App {
             if self.can_hide_in_tray() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide_window(ctx);
-            } else if self.queue.active() || self.stopping.is_some() {
+            } else if self.queue.active() || self.queue.running() || self.stopping.is_some() {
                 // without a tray the close button quits: same rules as F10, never cut a copy off mid-file
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.quit(ctx);

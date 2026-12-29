@@ -1124,6 +1124,63 @@ fn every_toolbar_button_shows_when_it_is_under_the_mouse() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn the_toolbar_shows_whether_operations_are_going_on() {
+    let d = tmp("toolbar_queue");
+    let ctx = egui::Context::default();
+    let (mut app, _commands) = app_in(&d, &ctx);
+    // the texts at the right end of the toolbar (the icon, and the count if any), and the action clicked there
+    let draw = |app: &mut App, click: Option<egui::Pos2>| {
+        let (mut texts, mut picked) = (vec![], None);
+        for pressed in [true, false] {
+            let events = click.into_iter().flat_map(|pos| {
+                let button = Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                [Event::PointerMoved(pos), button]
+            });
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                events: events.collect(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| picked = app.toolbar(ui).or(picked));
+            out.textures_delta.clear();
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.pos.x > 900.0 && t.pos.y < 40.0 => Some((
+                        t.galley.text().to_string(),
+                        t.galley.job.sections[0].format.color,
+                        t.visual_bounding_rect().center(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+        }
+        (texts, picked)
+    };
+    let (idle, _) = draw(&mut app, None);
+    assert_eq!(idle.len(), 1, "no count: {idle:?}");
+    let (_, picked) = draw(&mut app, Some(idle[0].2));
+    assert!(matches!(picked, Some(Action::Operations)));
+
+    copy_with_question(&mut app, &d);
+    let (busy, _) = draw(&mut app, None);
+    assert_eq!(busy.len(), 2, "{busy:?}");
+    assert_eq!(busy[1].0, "1");
+    assert_ne!(busy[0].1, idle[0].1, "greyed out only while idle");
+    app.queue.cancel_all();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Is a row tint painted at `at`?
 fn row_is_lit(shapes: &[egui::epaint::ClippedShape], text: egui::Color32, at: egui::Pos2) -> bool {
     let tint = theme::row_hover(text);

@@ -136,11 +136,17 @@ impl App {
 
     pub(super) fn rate_text(j: &queue::Job) -> String {
         let mut s = String::new();
+        if j.cancelling() {
+            return "cancelling...".into();
+        }
         if j.paused() {
             return "paused".into();
         }
         if j.waiting_for_user() {
             return "waiting for your answer".into();
+        }
+        if j.stalled() {
+            return "waiting for the disk".into();
         }
         if j.rate >= 1.0 {
             s += &format!("{}/s", wincom_core::entry::format_size(j.rate as u64));
@@ -247,6 +253,12 @@ impl App {
             .show(ctx, |ui| {
                 if self.queue.jobs.is_empty() {
                     ui.label("Nothing is running.");
+                }
+                let stopping = self.queue.stopping();
+                if stopping > 0 {
+                    ui.label(format!(
+                        "{stopping} cancelled operation(s) still wait for a slow disk. Do not unplug it yet."
+                    ));
                 }
                 egui::ScrollArea::vertical()
                     .max_height(420.0)

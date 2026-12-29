@@ -147,7 +147,9 @@ pub fn run(sources: &[PathBuf], dest: &Path, opts: &PackOptions, p: &Progress) {
         }
         Err(e) => {
             let _ = fs::remove_file(&part);
-            p.err(format!("{}: {e}", dest.display()));
+            if !p.cancelled() {
+                p.err(format!("{}: {e}", dest.display()));
+            }
         }
     }
 }

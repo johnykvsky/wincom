@@ -3342,7 +3342,7 @@ dependencies = [
 
 [[package]]
 name = "wincom"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "chrono",
  "dirs",
@@ -3358,7 +3358,7 @@ dependencies = [
 
 [[package]]
 name = "wincom-core"
-version = "0.0.20"
+version = "0.0.21"
 dependencies = [
  "bzip2",
  "chrono",

@@ -102,12 +102,6 @@ impl App {
         let mut pick = None;
         let mut go: Option<PathBuf> = None;
         let size = 18.0;
-        let busy = self
-            .queue
-            .jobs
-            .iter()
-            .filter(|j| matches!(j.state, JobState::Running | JobState::Queued))
-            .count();
         ui.horizontal(|ui| {
             // The padding is part of the button's background under the mouse, so it replaces most of the gap.
             ui.spacing_mut().button_padding = egui::vec2(4.0, 3.0);
@@ -145,20 +139,61 @@ impl App {
                         let r = ui
                             .add(egui::Button::new(text).frame_when_inactive(false))
                             .on_hover_text(tip);
-                        if a == Action::Operations && busy > 0 {
-                            badge(ui, r.rect, busy, &self.pal);
-                        }
                         if r.clicked() {
                             pick = Some(a);
                         }
                     }
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0); // for the count
+                if self.queue_status(ui, size) {
+                    pick = Some(Action::Operations);
+                }
+            });
         });
         if let Some(d) = go {
             self.go(d, None);
         }
         pick
+    }
+
+    /// Is anything going on? Greyed out when not; true when clicked.
+    fn queue_status(&self, ui: &mut egui::Ui, size: f32) -> bool {
+        let count = |s| self.queue.jobs.iter().filter(|j| j.state == s).count();
+        let (running, queued, stopping) = (
+            count(JobState::Running),
+            count(JobState::Queued),
+            self.queue.stopping(),
+        );
+        let busy = running + queued + stopping;
+        let tip = if busy == 0 {
+            "No operations are running".to_string()
+        } else {
+            [
+                (running, "running"),
+                (queued, "queued"),
+                (stopping, "cancelled, waiting for the disk"),
+            ]
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+        let text = egui::RichText::new(ph::QUEUE).size(size);
+        let text = if busy == 0 {
+            text.color(ui.visuals().text_color().gamma_multiply(0.35))
+        } else {
+            text
+        };
+        let r = ui
+            .add(egui::Button::new(text).frame_when_inactive(false))
+            .on_hover_text(tip);
+        if busy > 0 {
+            badge(ui, r.rect, busy, &self.pal);
+        }
+        r.clicked()
     }
 
     /// Home, `/` and the mounted drives with their free space; the one the active panel is on is marked.
@@ -209,7 +244,7 @@ impl App {
     }
 }
 
-/// A small count in the button's corner (running and waiting operations).
+/// A small count in the button's corner (operations going on).
 fn badge(ui: &egui::Ui, r: egui::Rect, n: usize, pal: &theme::Pal) {
     let c = egui::pos2(r.right() - 3.0, r.top() + 4.0);
     ui.painter().circle_filled(c, 7.0, pal.cursor_bg);

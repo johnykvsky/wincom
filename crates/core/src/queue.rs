@@ -5,7 +5,13 @@ use crate::ops::{self, OpKind, Progress};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// A cancelled job that has not stopped by then waits for a slow disk, which nothing can interrupt. It is let go: it
+/// only removes its unfinished file when the disk answers.
+const CANCEL_WAIT: Duration = Duration::from_secs(1);
+/// Without anything written for so long, a speed or time left would be made up.
+const STALLED: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobState {
@@ -36,9 +42,18 @@ pub struct Job {
     /// smoothed throughput in bytes per second (0 until measured)
     pub rate: f64,
     sample: Option<(Instant, u64)>,
+    /// when something was last written (or the job had a reason not to)
+    last_write: Option<Instant>,
+    cancelled: Option<Instant>,
 }
 
 impl Job {
+    fn stop(&mut self) {
+        if let Some(p) = &self.progress {
+            p.cancel.store(true, Relaxed);
+        }
+        self.cancelled.get_or_insert_with(Instant::now);
+    }
     pub fn fraction(&self) -> f32 {
         self.progress.as_ref().map(|p| p.fraction()).unwrap_or(0.0)
     }
@@ -52,6 +67,18 @@ impl Job {
             .as_ref()
             .map(|p| p.current.lock().unwrap().clone())
             .unwrap_or_default()
+    }
+    pub fn cancelling(&self) -> bool {
+        self.cancelled.is_some()
+    }
+    /// A copy or move that waits for the disk: nothing was written for a while.
+    pub fn stalled(&self) -> bool {
+        matches!(self.kind, OpKind::Copy | OpKind::Move)
+            && self
+                .progress
+                .as_ref()
+                .is_some_and(|p| p.bytes_total.load(Relaxed) > 0)
+            && self.last_write.is_some_and(|t| t.elapsed() >= STALLED)
     }
     /// Seconds left, once a throughput has been measured.
     pub fn eta_secs(&self) -> Option<u64> {
@@ -85,6 +112,8 @@ pub struct Queue {
     /// when set, queued jobs are not started (running ones continue)
     pub hold: bool,
     next_id: u64,
+    /// cancelled jobs that were let go while they waited for the disk
+    stopping: Vec<Arc<Progress>>,
 }
 
 impl Queue {
@@ -174,6 +203,8 @@ impl Queue {
             skipped: 0,
             rate: 0.0,
             sample: None,
+            last_write: None,
+            cancelled: None,
         });
         if immediate {
             self.start(id);
@@ -204,6 +235,7 @@ impl Queue {
         });
         j.state = JobState::Running;
         j.sample = Some((Instant::now(), 0));
+        j.last_write = Some(Instant::now());
     }
 
     /// Runs a queued job right now, in parallel with the rest.
@@ -217,6 +249,7 @@ impl Queue {
     /// Advances the queue: collects finished jobs, updates speeds, starts the next queued job.
     pub fn tick(&mut self) -> Vec<Finished> {
         let mut done = vec![];
+        self.stopping.retain(|p| !p.finished.load(Relaxed));
         for j in &mut self.jobs {
             if j.state != JobState::Running {
                 continue;
@@ -224,7 +257,12 @@ impl Queue {
             let Some(p) = j.progress.clone() else {
                 continue;
             };
-            if p.finished.load(Relaxed) {
+            let stopped = p.finished.load(Relaxed);
+            let let_go = !stopped && j.cancelled.is_some_and(|t| t.elapsed() >= CANCEL_WAIT);
+            if let_go {
+                self.stopping.push(p.clone());
+            }
+            if stopped || let_go {
                 j.errors = p.errors.lock().unwrap().clone();
                 j.skipped = p.skipped.load(Relaxed);
                 j.state = if j.errors.is_empty() && j.skipped == 0 {
@@ -236,7 +274,7 @@ impl Queue {
                 done.push(Finished {
                     id: j.id,
                     kind: j.kind,
-                    failed: j.state == JobState::Failed,
+                    failed: let_go || j.state == JobState::Failed,
                     sources: j.sources.clone(),
                 });
                 continue;
@@ -246,7 +284,13 @@ impl Queue {
                 if dt >= 0.5 {
                     // (skipping a big file is not speed)
                     let b = p.bytes_written();
-                    if !p.paused.load(Relaxed) && !p.waiting_for_user() {
+                    let idle = p.paused.load(Relaxed) || p.waiting_for_user();
+                    if idle || b != b0 {
+                        j.last_write = Some(Instant::now());
+                    }
+                    if j.stalled() {
+                        j.rate = 0.0; // measured again when it goes on
+                    } else if !idle {
                         let inst = b.saturating_sub(b0) as f64 / dt;
                         j.rate = if j.rate == 0.0 {
                             inst
@@ -276,7 +320,7 @@ impl Queue {
         done
     }
 
-    /// Queued jobs are dropped; running ones are told to stop (and disappear when they report finished).
+    /// Queued jobs are dropped; running ones are told to stop, and disappear when they have, or soon after.
     pub fn cancel(&mut self, id: u64) {
         let Some(i) = self.jobs.iter().position(|j| j.id == id) else {
             return;
@@ -286,9 +330,7 @@ impl Queue {
                 self.jobs.remove(i);
             }
             JobState::Running => {
-                if let Some(p) = &self.jobs[i].progress {
-                    p.cancel.store(true, Relaxed);
-                }
+                self.jobs[i].stop();
             }
             _ => {
                 self.jobs.remove(i);
@@ -299,16 +341,21 @@ impl Queue {
     /// Drops every queued job and tells every running one to stop (each removes its half-written file).
     pub fn cancel_all(&mut self) {
         self.jobs.retain(|j| j.state != JobState::Queued);
-        for j in &self.jobs {
-            if let (JobState::Running, Some(p)) = (j.state, &j.progress) {
-                p.cancel.store(true, Relaxed);
+        for j in &mut self.jobs {
+            if j.state == JobState::Running {
+                j.stop();
             }
         }
     }
 
+    /// How many cancelled jobs still wait for the disk?
+    pub fn stopping(&self) -> usize {
+        self.stopping.len()
+    }
+
     /// Is a job still working (it may be finishing after a cancel)?
     pub fn running(&self) -> bool {
-        self.jobs.iter().any(|j| j.state == JobState::Running)
+        !self.stopping.is_empty() || self.jobs.iter().any(|j| j.state == JobState::Running)
     }
 
     pub fn toggle_pause(&mut self, id: u64) {
@@ -365,6 +412,61 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("timeout");
+    }
+
+    /// A job whose worker hangs in the disk, and one that waits for its turn.
+    fn stuck() -> (Queue, Arc<Progress>) {
+        let mut q = Queue {
+            hold: true,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            q.add(OpKind::Move, vec!["/a".into()], Some("/b".into()), false);
+        }
+        let p = Arc::new(Progress::interactive());
+        p.bytes_total.store(100, Relaxed);
+        let j = &mut q.jobs[0];
+        j.progress = Some(p.clone());
+        j.state = JobState::Running;
+        j.sample = Some((Instant::now(), 0));
+        j.last_write = Some(Instant::now());
+        (q, p)
+    }
+
+    #[test]
+    fn a_cancelled_job_does_not_wait_for_a_hanging_disk() {
+        let (mut q, p) = stuck();
+        let id = q.jobs[0].id;
+        q.cancel(id);
+        assert!(p.cancel.load(Relaxed) && q.jobs[0].cancelling());
+        let t = Instant::now();
+        let fin = pump(&mut q, |q| q.jobs.len() == 1);
+        assert!(t.elapsed() < CANCEL_WAIT * 2);
+        assert!(fin.len() == 1 && fin[0].id == id && fin[0].failed);
+        assert_eq!(q.stopping(), 1);
+        assert!(q.running(), "a quit still gives it a moment");
+        p.finished.store(true, Relaxed);
+        assert!(q.tick().is_empty(), "reported once");
+        assert!(q.stopping() == 0 && !q.running());
+    }
+
+    #[test]
+    fn no_time_left_is_made_up_while_the_disk_hangs() {
+        let (mut q, p) = stuck();
+        p.bytes_done.store(50, Relaxed);
+        q.jobs[0].sample = Instant::now().checked_sub(STALLED).map(|t| (t, 0));
+        q.tick();
+        assert!(q.jobs[0].eta_secs().is_some() && !q.jobs[0].stalled());
+        let before = Instant::now().checked_sub(STALLED);
+        q.jobs[0].last_write = before;
+        q.jobs[0].sample = before.map(|t| (t, 50));
+        q.tick();
+        assert!(q.jobs[0].stalled() && q.jobs[0].eta_secs().is_none());
+        // a question is no reason to blame the disk
+        p.paused.store(true, Relaxed);
+        q.jobs[0].sample = before.map(|t| (t, 50));
+        q.tick();
+        assert!(!q.jobs[0].stalled());
     }
 
     #[test]

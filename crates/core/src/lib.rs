@@ -20,3 +20,4 @@ pub mod search;
 pub mod sizes;
 pub mod viewer;
 pub mod watch;
+mod writeback;

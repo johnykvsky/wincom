@@ -32,7 +32,7 @@ and leaves `config.json` as a backup. After that it is no longer read.
 | `theme` | string | `"dark"` | Theme name: the file `themes/<name>.json` in the config folder. `dark` and `light` are built in, and `auto` uses one of these two, like the desktop, and follows it when it changes; add your own file and put its name here. Also switchable from the Show menu. |
 | `show_hidden` | bool | `false` | Show dotfiles. Also Ctrl+. and the Show menu. |
 | `status_bar` | bool | `true` | The info line under the panels: name, type, permissions, owner:group, exact size and modification time of the file under the cursor. Also the Show menu. |
-| `toolbar` | list of strings | see below | The icon bar under the menu, left to right. Each item is an action name (as in `keys`), `"drives"` for the drives menu or `"\|"` for a separator. `[]` hides the toolbar. Unknown names are reported at startup and left out. |
+| `toolbar` | list of strings | see below | The icon bar under the menu, left to right. Each item is an action name (as in `keys`), `"drives"` for the drives menu or `"\|"` for a separator. The operations status at the right end is always there. `[]` hides the toolbar. Unknown names are reported at startup and left out. |
 | `buttons` | list of tables | F3...F10 | The button bar at the bottom. Each button is a `[[buttons]]` section with `label = "F5 Copy"` and `action = "copy"`. `action` is an action name as in `keys`. With `buttons = []` the bar stays visible but empty. |
 
 Default `toolbar`:
