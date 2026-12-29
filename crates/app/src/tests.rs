@@ -1304,3 +1304,73 @@ fn commands_get_the_exact_file_name() {
     let argv = launch::terminal_run_argv(&cfg, Path::new("/{cmd}"), os(b"run \xff")).unwrap();
     assert_eq!(argv, [os(b"t"), os(b"--in=/{cmd}"), os(b"run \xff")]);
 }
+
+/// ".." shows the parent folder scrolled as it was left; a parent not seen before has the row in the middle.
+#[test]
+fn leaving_a_folder_shows_its_row_in_place() {
+    let d = tmp("leave");
+    for i in 0..100 {
+        std::fs::create_dir_all(d.join(format!("d{i:03}"))).unwrap();
+        // its list is longer than the panel too, but shorter than the parent's
+        std::fs::create_dir_all(d.join(format!("d060/s{:02}", i % 30))).unwrap();
+    }
+    let theme = wincom_core::config::Theme::default();
+    let pal = theme::Pal::from(&theme.colors);
+    let panel_at = |loc: &Path| Panel {
+        tabs: vec![loaded(loc)],
+        active: 0,
+        view: Default::default(),
+        rect: egui::Rect::NOTHING,
+    };
+    let draw = |ctx: &egui::Context, p: &mut Panel| {
+        // long enough for any scroll animation to end
+        for _ in 0..60 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 507.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                panel::draw(ui, p, &pal, true, 1, 12.0, 20.0, None, None);
+            });
+            out.textures_delta.clear();
+        }
+    };
+    let up = |p: &mut Panel| {
+        p.tab()
+            .navigate(d.clone().into(), Some("d060".into()), true);
+    };
+
+    // in and out again
+    let ctx = egui::Context::default();
+    let mut p = panel_at(&d);
+    draw(&ctx, &mut p);
+    at(p.tab(), "d060");
+    p.tab().offset = 1000.0;
+    p.tab().want_scroll = true;
+    draw(&ctx, &mut p);
+    assert_eq!(p.tab().offset, 1000.0);
+    p.tab().navigate(d.join("d060").into(), None, true);
+    load(p.tab());
+    draw(&ctx, &mut p);
+    assert_eq!(p.tab().offset, 0.0);
+    up(&mut p);
+    load(p.tab());
+    draw(&ctx, &mut p);
+    assert_eq!(p.tab().current().unwrap().name, "d060");
+    assert_eq!(p.tab().offset, 1000.0);
+
+    // the tab was opened inside the folder; the parent was never shown
+    let ctx = egui::Context::default();
+    let mut p = panel_at(&d.join("d060"));
+    draw(&ctx, &mut p);
+    up(&mut p);
+    load(p.tab());
+    draw(&ctx, &mut p);
+    let t = p.tab();
+    let middle = t.cursor as f32 * 20.0 + 10.0 - t.offset;
+    assert!((middle - t.view_h / 2.0).abs() <= 1.0, "{middle}");
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -84,10 +84,21 @@ pub struct Tab {
     /// the archive this tab shows (kept while it shows it: the archive cache never drops it meanwhile)
     pub archive: Option<Arc<wincom_core::archive::Archive>>,
     /// folders visited before / after (Ctrl+Shift+E / Ctrl+Shift+W), with the entry the cursor was on
-    back: Vec<(Location, String)>,
-    forward: Vec<(Location, String)>,
+    back: Vec<Visited>,
+    forward: Vec<Visited>,
+    /// the folder being loaded is a new one: where its list was scrolled to when last seen, if known
+    place: Option<Option<f32>>,
     /// where a menu opened from the keyboard (Shift+F10) appears: below the cursor row, set while drawing
     pub menu_anchor: Option<egui::Pos2>,
+}
+
+/// A folder as the history remembers it.
+struct Visited {
+    loc: Location,
+    /// the entry the cursor was on
+    name: String,
+    /// how far the list was scrolled
+    offset: f32,
 }
 
 /// How many folders back / forward a tab remembers.
@@ -160,6 +171,7 @@ impl Tab {
             archive: None,
             back: vec![],
             forward: vec![],
+            place: None,
             menu_anchor: None,
         };
         t.reload(show_hidden, None);
@@ -453,9 +465,30 @@ impl Tab {
         self.cursor = keep
             .and_then(|k| self.entries.iter().position(|e| e.name == k))
             .unwrap_or(self.cursor.min(self.entries.len().saturating_sub(1)));
+        if let Some(place) = self.place.take() {
+            self.offset = place.unwrap_or_else(|| self.centred());
+        }
+    }
+
+    /// The scroll offset for a folder not seen before: the top, or the cursor's row in the middle if it is
+    /// further down.
+    fn centred(&self) -> f32 {
+        let top = self.cursor as f32 * self.row_h;
+        if top + self.row_h <= self.view_h {
+            return 0.0;
+        }
+        let max = (self.entries.len() as f32 * self.row_h - self.view_h).max(0.0);
+        (top - (self.view_h - self.row_h) / 2.0).clamp(0.0, max)
     }
 
     pub fn navigate(&mut self, loc: Location, select: Option<String>, show_hidden: bool) {
+        // a folder seen before (".." mostly) shows up as it was left
+        let place = if loc == self.loc {
+            Some(self.offset)
+        } else {
+            let seen = self.back.iter().rev().find(|v| v.loc == loc);
+            seen.map(|v| v.offset)
+        };
         if loc != self.loc {
             let here = self.here();
             self.back.push(here);
@@ -464,13 +497,16 @@ impl Tab {
             }
             self.forward.clear();
         }
-        self.show(loc, select, show_hidden);
+        self.show(loc, select, place, show_hidden);
     }
 
-    /// The folder and the entry under the cursor, as history remembers them.
-    fn here(&self) -> (Location, String) {
-        let name = self.current().map(|e| e.name.clone()).unwrap_or_default();
-        (self.loc.clone(), name)
+    /// The folder as it is shown now, for the history.
+    fn here(&self) -> Visited {
+        Visited {
+            loc: self.loc.clone(),
+            name: self.current().map(|e| e.name.clone()).unwrap_or_default(),
+            offset: self.offset,
+        }
     }
 
     /// Goes one step back (`back = true`) or forward in the folder history, skipping folders that are gone.
@@ -482,7 +518,7 @@ impl Tab {
             } else {
                 &mut self.forward
             };
-            let Some((loc, name)) = from.pop() else {
+            let Some(Visited { loc, name, offset }) = from.pop() else {
                 return false;
             };
             if !exists(&loc) {
@@ -494,13 +530,20 @@ impl Tab {
             } else {
                 self.back.push(here);
             }
-            self.show(loc, Some(name), show_hidden);
+            self.show(loc, Some(name), Some(offset), show_hidden);
             return true;
         }
     }
 
-    /// Shows `loc` without touching the history.
-    fn show(&mut self, loc: Location, select: Option<String>, show_hidden: bool) {
+    /// Shows `loc` without touching the history, scrolled to `place` if known. The cursor's row is always
+    /// brought into view.
+    fn show(
+        &mut self,
+        loc: Location,
+        select: Option<String>,
+        place: Option<f32>,
+        show_hidden: bool,
+    ) {
         for j in self.size_jobs.values() {
             j.cancel.store(true, Relaxed);
         }
@@ -517,8 +560,9 @@ impl Tab {
             self.entries.insert(0, Entry::parent_entry());
         }
         self.error = None;
-        self.reload(show_hidden, Some(select.unwrap_or_default()));
         self.offset = 0.0;
+        self.place = Some(place); // used once the entries are there
+        self.reload(show_hidden, Some(select.unwrap_or_default()));
     }
 
     pub fn set_cursor(&mut self, i: isize) {
@@ -1204,6 +1248,10 @@ fn list(
     let (pal, row_h, xs) = (c.pal, c.row_h, &cols.xs);
     let list_h = (ui.available_height() - row_h).max(row_h * 3.0);
     let n = tab.entries.len();
+    // egui's fade at the edges would veil the cursor's row when it is the first or last one in view
+    ui.spacing_mut().scroll.fade.strength = 0.0;
+    // egui springs back to the end of the list drawn before: after a shorter folder this one would scroll up
+    ui.spacing_mut().scroll.kinetic.rubber_band = false;
     let mut sa = egui::ScrollArea::vertical()
         .id_salt(("list", c.idx))
         .auto_shrink([false, false])
