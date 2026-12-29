@@ -17,7 +17,8 @@ const MASK: u32 = libc::IN_CREATE
     | libc::IN_MOVE_SELF;
 
 struct Shared {
-    wds: Mutex<HashMap<i32, PathBuf>>,
+    /// the watched paths by watch; two paths to the same folder (one through a symlink) share a watch
+    wds: Mutex<HashMap<i32, Vec<PathBuf>>>,
     dirty: Mutex<HashSet<PathBuf>>,
     stop: AtomicBool,
 }
@@ -64,17 +65,20 @@ impl Watcher {
                     let mut wds = s2.wds.lock().unwrap();
                     if mask & libc::IN_Q_OVERFLOW != 0 {
                         // events were lost: any watched folder may have changed
-                        s2.dirty.lock().unwrap().extend(wds.values().cloned());
+                        s2.dirty
+                            .lock()
+                            .unwrap()
+                            .extend(wds.values().flatten().cloned());
                         any = true;
                     } else if mask & libc::IN_IGNORED != 0 {
                         // the kernel dropped the watch (folder deleted or unmounted): forget it, so that
                         // `set_paths` watches the path again once it exists anew
-                        if let Some(path) = wds.remove(&wd) {
-                            s2.dirty.lock().unwrap().insert(path);
+                        if let Some(paths) = wds.remove(&wd) {
+                            s2.dirty.lock().unwrap().extend(paths);
                             any = true;
                         }
-                    } else if let Some(path) = wds.get(&wd) {
-                        s2.dirty.lock().unwrap().insert(path.clone());
+                    } else if let Some(paths) = wds.get(&wd) {
+                        s2.dirty.lock().unwrap().extend(paths.iter().cloned());
                         any = true;
                     }
                     drop(wds);
@@ -95,19 +99,17 @@ impl Watcher {
     pub fn set_paths(&mut self, paths: &[PathBuf]) {
         let mut wds = self.sh.wds.lock().unwrap();
         let want: HashSet<&PathBuf> = paths.iter().collect();
-        let stale: Vec<i32> = wds
-            .iter()
-            .filter(|(_, p)| !want.contains(p))
-            .map(|(w, _)| *w)
-            .collect();
-        for w in stale {
-            unsafe {
-                libc::inotify_rm_watch(self.fd, w);
+        wds.retain(|w, watched| {
+            watched.retain(|p| want.contains(p));
+            if watched.is_empty() {
+                unsafe {
+                    libc::inotify_rm_watch(self.fd, *w);
+                }
             }
-            wds.remove(&w);
-        }
+            !watched.is_empty()
+        });
         for p in paths {
-            if wds.values().any(|q| q == p) {
+            if wds.values().flatten().any(|q| q == p) {
                 continue;
             }
             let Ok(c) = CString::new(Path::new(p).as_os_str().as_bytes()) else {
@@ -116,13 +118,14 @@ impl Watcher {
             let wd =
                 unsafe { libc::inotify_add_watch(self.fd, c.as_ptr(), MASK | libc::IN_ONLYDIR) };
             if wd >= 0 {
-                wds.insert(wd, p.clone());
+                wds.entry(wd).or_default().push(p.clone());
             }
         }
     }
 
     pub fn watched(&self) -> HashSet<PathBuf> {
-        self.sh.wds.lock().unwrap().values().cloned().collect()
+        let wds = self.sh.wds.lock().unwrap();
+        wds.values().flatten().cloned().collect()
     }
 
     /// Directories that changed since the last call.

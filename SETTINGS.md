@@ -6,7 +6,7 @@ wincom keeps its settings in `~/.config/wincom/` (`$XDG_CONFIG_HOME/wincom` if t
 |---|---|
 | `config.toml` | Your settings: every option below. Edit it by hand. |
 | `themes/*.json` | Colors and fonts. `dark.json` and `light.json` are written on first run. |
-| `state.json` | Open tabs, last folders, columns, sorting, splitter position and window size. wincom manages it and saves it while running and on exit, so don't edit it. If it can't be read, it is kept as `state.json.broken` and wincom starts with a fresh one. |
+| `state.json` | Open tabs, last folders, columns, sorting, splitter position, window size and multi-rename presets. wincom manages it and saves it while running and on exit, so don't edit it. If it can't be read, it is kept as `state.json.broken` and wincom starts with a fresh one. |
 
 ## Editing and applying
 

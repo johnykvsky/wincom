@@ -86,6 +86,37 @@ fn noreplace_impl(from: &Path, to: &Path, kernel: bool, links: bool) -> io::Resu
     std::fs::rename(from, to)
 }
 
+/// Sets the modification time of `path` itself, not of what a symlink points to.
+pub fn set_link_time(path: &Path, time: std::time::SystemTime) -> io::Result<()> {
+    let c = cstr(path)?;
+    let (secs, nanos) = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        // before 1970: whole seconds down, the rest up
+        Err(e) => {
+            let d = e.duration();
+            let up = (1_000_000_000 - d.subsec_nanos()) % 1_000_000_000;
+            (-(d.as_secs() as i64) - i64::from(up > 0), up)
+        }
+    };
+    let mut t: [libc::timespec; 2] = unsafe { std::mem::zeroed() };
+    t[0].tv_nsec = libc::UTIME_OMIT; // access time
+    t[1].tv_sec = secs as _;
+    t[1].tv_nsec = nanos as _;
+    // SAFETY: `c` is NUL-terminated and `t` holds the two times the call reads
+    let r = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            t.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Same file (device + inode), without following symlinks.
 pub fn same_inode(a: &Path, b: &Path) -> bool {
     match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
@@ -159,6 +190,30 @@ pub fn fs_type(p: &Path) -> Option<i64> {
         return None;
     }
     Some(st.f_type as i64)
+}
+
+const EXFAT_SUPER_MAGIC: i64 = 0x2011_BAB0;
+
+/// A folder with this name counts as FAT in tests, which cannot mount one.
+#[cfg(test)]
+pub const PRETEND_FAT: &str = "pretend_fat";
+
+/// Is `dir` on a FAT or exFAT drive, which cannot store every name?
+pub fn has_dos_names(dir: &Path) -> bool {
+    #[cfg(test)]
+    if dir.ends_with(PRETEND_FAT) {
+        return true;
+    }
+    matches!(fs_type(dir), Some(MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC))
+}
+
+pub const DOS_NAME_PROBLEM: &str =
+    "FAT and exFAT drives cannot store a name with \\ : * ? \" < > | or a control character";
+
+/// Can FAT and exFAT not store this name? (See [`DOS_NAME_PROBLEM`].)
+pub fn bad_dos_name(name: &std::ffi::OsStr) -> bool {
+    let bad = |b: &u8| *b < 0x20 || b"\\:*?\"<>|".contains(b);
+    name.as_encoded_bytes().iter().any(bad)
 }
 
 /// Largest file the filesystem holding `dir` can store, when it has a small limit (FAT: 4 GiB - 1).

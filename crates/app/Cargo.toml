@@ -1,7 +1,8 @@
 [package]
 name = "wincom"
-version = "0.0.19"
+version = "0.0.20"
 edition = "2021"
+rust-version.workspace = true
 
 [dependencies]
 wincom-core = { path = "../core" }

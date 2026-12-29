@@ -1,5 +1,8 @@
 //! Starting other programs: viewers, editors, terminals and "Open with".
 use super::*;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use wincom_core::openwith::{fill, split_args};
 
 pub(super) fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
@@ -17,39 +20,50 @@ pub(super) fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<
 }
 
 /// Quotes `s` for a POSIX shell.
-pub(super) fn sh_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
+pub(super) fn sh_quote(s: &OsStr) -> OsString {
+    let plain = |c: &u8| c.is_ascii_alphanumeric() || b"/._-+=:,@%".contains(c);
+    if !s.is_empty() && s.as_bytes().iter().all(plain) {
+        return s.to_owned();
     }
+    let mut out = vec![b'\''];
+    for &b in s.as_bytes() {
+        match b {
+            b'\'' => out.extend(b"'\\''"),
+            b => out.push(b),
+        }
+    }
+    out.push(b'\'');
+    OsString::from_vec(out)
 }
 
-pub(super) fn fill(template: &[String], dir: &Path, cmd: &str) -> Vec<String> {
-    template
-        .iter()
-        .map(|a| {
-            a.replace("{dir}", &dir.display().to_string())
-                .replace("{cmd}", cmd)
-        })
-        .collect()
+fn fill_all(template: &[String], dir: &Path, cmd: &OsStr) -> Vec<OsString> {
+    let vars = [("{dir}", dir.as_os_str()), ("{cmd}", cmd)];
+    template.iter().map(|a| fill(a, &vars)).collect()
+}
+
+/// argv of the configured command `tool` on `path`, which replaces `{file}` or else goes last.
+pub(super) fn tool_argv(tool: &str, path: &Path) -> Vec<OsString> {
+    let parts = split_args(tool);
+    let vars = [("{file}", path.as_os_str())];
+    let mut argv: Vec<OsString> = parts.iter().map(|a| fill(a, &vars)).collect();
+    if !argv.is_empty() && !parts.iter().any(|a| a.contains("{file}")) {
+        argv.push(path.into());
+    }
+    argv
 }
 
 /// argv that opens a terminal in `dir` (config `terminal_open`, else an autodetected emulator).
-pub(super) fn terminal_open_argv(cfg: &Config, dir: &Path) -> Option<Vec<String>> {
+pub(super) fn terminal_open_argv(cfg: &Config, dir: &Path) -> Option<Vec<OsString>> {
     if !cfg.terminal_open.is_empty() {
-        return Some(fill(&cfg.terminal_open, dir, ""));
+        return Some(fill_all(&cfg.terminal_open, dir, OsStr::new("")));
     }
-    find_terminal().map(|t| vec![t])
+    find_terminal().map(|t| vec![t.into()])
 }
 
 /// argv that runs `cmd` (a shell command line) in a terminal (config `terminal_run`, else an autodetected emulator).
-pub(super) fn terminal_run_argv(cfg: &Config, dir: &Path, cmd: &str) -> Option<Vec<String>> {
+pub(super) fn terminal_run_argv(cfg: &Config, dir: &Path, cmd: &OsStr) -> Option<Vec<OsString>> {
     if !cfg.terminal_run.is_empty() {
-        return Some(fill(&cfg.terminal_run, dir, cmd));
+        return Some(fill_all(&cfg.terminal_run, dir, cmd));
     }
     let t = find_terminal()?;
     let sep = if t.contains("gnome-terminal") {
@@ -57,12 +71,18 @@ pub(super) fn terminal_run_argv(cfg: &Config, dir: &Path, cmd: &str) -> Option<V
     } else {
         "-e"
     };
-    Some(vec![t, sep.into(), "sh".into(), "-c".into(), cmd.into()])
+    Some(vec![
+        t.into(),
+        sep.into(),
+        "sh".into(),
+        "-c".into(),
+        cmd.into(),
+    ])
 }
 
-pub(super) fn spawn_argv(argv: &[String], dir: &Path) -> std::io::Result<()> {
+pub(super) fn spawn_argv(argv: &[OsString], dir: &Path) -> std::io::Result<()> {
     let Some(prog) = argv.first() else {
-        return Err(std::io::Error::other("empty command"));
+        return Err(std::io::Error::other("no command configured"));
     };
     let mut c = std::process::Command::new(prog);
     c.args(&argv[1..]).current_dir(dir);
@@ -91,24 +111,7 @@ pub(super) fn find_terminal() -> Option<String> {
 
 impl App {
     pub(super) fn run_tool(&mut self, tool: &str, path: &Path) -> std::io::Result<()> {
-        let mut parts = wincom_core::openwith::split_args(tool);
-        if parts.is_empty() {
-            return Err(std::io::Error::other("no command configured"));
-        }
-        let p = path.display().to_string();
-        let mut replaced = false;
-        for a in &mut parts {
-            if a.contains("{file}") {
-                *a = a.replace("{file}", &p);
-                replaced = true;
-            }
-        }
-        if !replaced {
-            parts.push(p);
-        }
-        let mut c = std::process::Command::new(&parts[0]);
-        c.args(&parts[1..]).current_dir(self.host_dir());
-        spawn_detached(c)
+        spawn_argv(&tool_argv(tool, path), &self.host_dir())
     }
 
     pub(super) fn open_terminal(&mut self) {
@@ -116,7 +119,7 @@ impl App {
         match terminal_open_argv(&self.cfg, &cwd) {
             Some(argv) => {
                 if let Err(e) = spawn_argv(&argv, &cwd) {
-                    self.msg("Error", format!("{}: {e}", argv[0]));
+                    self.msg("Error", format!("{}: {e}", argv[0].to_string_lossy()));
                 }
             }
             None => self.msg("Error", NO_TERMINAL.into()),
@@ -131,7 +134,7 @@ impl App {
                 .iter()
                 .map(|a| sh_quote(a))
                 .collect::<Vec<_>>()
-                .join(" ");
+                .join(OsStr::new(" "));
             match terminal_run_argv(&self.cfg, &cwd, &line) {
                 Some(v) => argv = v,
                 None => return self.msg("Error", NO_TERMINAL.into()),

@@ -3,7 +3,7 @@
 use super::index::{Builder, Index, Kind, Meta};
 use super::{decoder, Codec, Sink};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -31,8 +31,46 @@ pub(super) fn header_ok(b: &[u8; 512]) -> bool {
     b[0] != 0 && sum == stored
 }
 
-fn archive(path: &Path, codec: Codec) -> io::Result<tar::Archive<Box<dyn Read>>> {
-    Ok(tar::Archive::new(decoder(codec, File::open(path)?)?))
+/// A plain tar: data nobody wants is jumped over instead of read.
+struct Plain {
+    r: BufReader<File>,
+    pos: u64,
+    len: u64,
+}
+
+impl Plain {
+    fn open(path: &Path) -> io::Result<tar::Archive<Plain>> {
+        let f = File::open(path)?;
+        let len = f.metadata()?.len();
+        let r = BufReader::with_capacity(256 << 10, f);
+        Ok(tar::Archive::new(Plain { r, pos: 0, len }))
+    }
+}
+
+impl Read for Plain {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.r.read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Plain {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+            SeekFrom::End(n) => self.len.checked_add_signed(n),
+        };
+        // a file can be moved in beyond its end: that would hide that the archive is cut off
+        let pos = pos.filter(|p| *p <= self.len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "the archive ends too early")
+        })?;
+        // unlike `seek`, this keeps the buffer: small files are not read again and again
+        self.r.seek_relative(pos.wrapping_sub(self.pos) as i64)?;
+        self.pos = pos;
+        Ok(pos)
+    }
 }
 
 /// A header's modification time. Times before 1970 are stored as negative numbers (two's complement).
@@ -48,7 +86,7 @@ fn time(secs: u64) -> Option<SystemTime> {
 
 /// The real name of a sparse file stored in GNU tar's pax format. Its data is mixed with a map of the holes,
 /// which the tar reader does not decode: extracted as it is, the file would be garbage.
-fn pax_sparse_name(e: &mut tar::Entry<Box<dyn Read>>) -> io::Result<Option<Vec<u8>>> {
+fn pax_sparse_name<R: Read>(e: &mut tar::Entry<R>) -> io::Result<Option<Vec<u8>>> {
     let mut name = e.path_bytes().into_owned();
     let mut sparse = false;
     if let Some(ext) = e.pax_extensions()? {
@@ -64,9 +102,15 @@ fn pax_sparse_name(e: &mut tar::Entry<Box<dyn Read>>) -> io::Result<Option<Vec<u
 }
 
 pub(super) fn index(path: &Path, codec: Codec) -> io::Result<Index> {
+    if codec == Codec::Plain {
+        return index_entries(Plain::open(path)?.entries_with_seek()?);
+    }
+    index_entries(tar::Archive::new(decoder(codec, File::open(path)?)?).entries()?)
+}
+
+fn index_entries<R: Read>(entries: tar::Entries<R>) -> io::Result<Index> {
     let mut b = Builder::new();
-    let mut ar = archive(path, codec)?;
-    for (i, e) in ar.entries()?.enumerate() {
+    for (i, e) in entries.enumerate() {
         let mut e = e?;
         // settings for the whole archive (every `git archive` has one), not a file
         if e.header().entry_type().is_pax_global_extensions() {
@@ -112,8 +156,17 @@ pub(super) fn index(path: &Path, codec: Codec) -> io::Result<Index> {
 }
 
 pub(super) fn stream(path: &Path, codec: Codec, sink: &mut dyn Sink) -> io::Result<()> {
-    let mut ar = archive(path, codec)?;
-    for (i, e) in ar.entries()?.enumerate() {
+    if codec == Codec::Plain {
+        return stream_entries(Plain::open(path)?.entries_with_seek()?, sink);
+    }
+    stream_entries(
+        tar::Archive::new(decoder(codec, File::open(path)?)?).entries()?,
+        sink,
+    )
+}
+
+fn stream_entries<R: Read>(entries: tar::Entries<R>, sink: &mut dyn Sink) -> io::Result<()> {
+    for (i, e) in entries.enumerate() {
         if sink.remaining() == 0 {
             break;
         }
@@ -123,4 +176,38 @@ pub(super) fn stream(path: &Path, codec: Codec, sink: &mut dyn Sink) -> io::Resu
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testdata::*;
+    use super::*;
+    use std::io::Write;
+
+    /// Listing a plain tar does not read the files in it; a cut-off one is still noticed.
+    #[test]
+    fn jumps_over_the_data_of_a_plain_tar() {
+        let d = tmp("tar_seek");
+        let file = d.join("a.tar");
+        let size = 1 << 38;
+        let big = TarEntry {
+            declared: Some(size),
+            ..TarEntry::file("big", b"")
+        };
+        // a hole in place of the data of "big"
+        let head = tar_bytes(&[big])[..512].to_vec();
+        let mut f = File::create(&file).unwrap();
+        f.write_all(&head).unwrap();
+        f.seek(SeekFrom::Start(512 + size)).unwrap();
+        f.write_all(&tar_bytes(&[TarEntry::file("after", b"x")]))
+            .unwrap();
+        let t = std::time::Instant::now();
+        let ix = index(&file, Codec::Plain).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(ix.node(ix.lookup("big").unwrap()).size, size);
+        assert_eq!(ix.node(ix.lookup("after").unwrap()).size, 1);
+        f.set_len(size).unwrap();
+        assert!(index(&file, Codec::Plain).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

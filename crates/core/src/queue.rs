@@ -1,7 +1,7 @@
 //! Operations queue: copy/move/delete jobs that run one after another (queued) or right away (immediate),
 //! with pause, cancel, reordering and speed / time-left estimates.
 use crate::archive::Archive;
-use crate::ops::{self, OpKind, Policy, Progress};
+use crate::ops::{self, OpKind, Progress};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -66,9 +66,7 @@ impl Job {
         Some((left as f64 / self.rate).ceil() as u64)
     }
     pub fn waiting_for_user(&self) -> bool {
-        self.progress
-            .as_ref()
-            .is_some_and(|p| p.conflict.lock().unwrap().is_some())
+        self.progress.as_ref().is_some_and(|p| p.waiting_for_user())
     }
 }
 
@@ -191,7 +189,7 @@ impl Queue {
         else {
             return;
         };
-        let p = Arc::new(Progress::new(Policy::Ask));
+        let p = Arc::new(Progress::interactive());
         j.progress = Some(match (&j.extract, &j.pack, &j.dest) {
             (Some((a, nodes)), _, Some(dest)) => {
                 crate::archive::extract::spawn(a.clone(), nodes.clone(), dest.clone(), p)
@@ -246,8 +244,9 @@ impl Queue {
             if let Some((t, b0)) = j.sample {
                 let dt = t.elapsed().as_secs_f64();
                 if dt >= 0.5 {
-                    let b = p.bytes_done.load(Relaxed);
-                    if !p.paused.load(Relaxed) && p.conflict.lock().unwrap().is_none() {
+                    // (skipping a big file is not speed)
+                    let b = p.bytes_written();
+                    if !p.paused.load(Relaxed) && !p.waiting_for_user() {
                         let inst = b.saturating_sub(b0) as f64 / dt;
                         j.rate = if j.rate == 0.0 {
                             inst

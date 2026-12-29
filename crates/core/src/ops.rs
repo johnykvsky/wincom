@@ -5,11 +5,14 @@
 //!   no-replace rename, so a file that appears meanwhile (another operation, another program) is asked about;
 //! - new data is written under a temporary name and only renamed into place once complete;
 //! - before a move deletes a source, or an overwrite drops the old file, the new copy is flushed to disk;
-//! - folders are never followed through symlinks, never copied into themselves, never deleted across mounts.
+//! - folder symlinks in the source are copied as links, never followed (an existing one at the destination may be
+//!   merged into, after asking); folders are never copied into themselves, never deleted across mounts.
 use crate::fsx;
+use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -35,6 +38,10 @@ pub enum Policy {
     Overwrite,
     Skip,
     Newer,
+    /// overwrite when the new file is larger
+    Larger,
+    /// overwrite when the new file is smaller
+    Smaller,
     Rename,
 }
 
@@ -54,6 +61,8 @@ pub enum Decision {
     Overwrite,
     Skip,
     Newer,
+    Larger,
+    Smaller,
     /// new file name (in the same folder)
     Rename(String),
 }
@@ -70,8 +79,85 @@ pub struct Conflict {
     pub suggested: String,
     /// both are folders: the choices are merge / skip / rename
     pub is_dir: bool,
+    /// `dst` is a symbolic link to a folder: merging writes into the folder it points to
+    pub link_to: Option<PathBuf>,
     /// why the previous answer was not accepted (e.g. an invalid new name)
     pub problem: Option<String>,
+}
+
+/// The files need more space than the destination says it has. Only an estimate: sparse files and shared blocks
+/// may need less, so the user decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoSpace {
+    pub needed: u64,
+    pub free: u64,
+}
+
+impl std::fmt::Display for NoSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "Not enough free space on the destination: {} needed, {} free",
+            crate::entry::format_size(self.needed),
+            crate::entry::format_size(self.free)
+        )
+    }
+}
+
+/// Something that could not be moved to the trash.
+#[derive(Clone, Debug)]
+pub struct TrashFailure {
+    pub path: PathBuf,
+    pub error: String,
+    /// device and inode: only this very item may be deleted instead
+    id: (u64, u64),
+}
+
+/// Something that failed, but may work when tried again: a drive that is back, a full disk with room again.
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub path: PathBuf,
+    pub error: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnFailure {
+    Retry,
+    /// leave this one out; it is listed at the end
+    Skip,
+    /// the same for everything else that fails, without asking
+    SkipAll,
+}
+
+/// Can trying again help? Not when the system says that it never will.
+fn worth_retrying(e: &io::Error) -> bool {
+    // without a number it comes from this program or a decoder, not from a disk or the network
+    e.raw_os_error().is_some_and(|n| {
+        ![
+            libc::EPERM,
+            libc::EEXIST,
+            libc::EXDEV,
+            libc::ENOTDIR,
+            libc::EISDIR,
+            libc::EINVAL,
+            libc::EFBIG,
+            libc::EMLINK,
+            libc::ENAMETOOLONG,
+            libc::ENOSYS,
+            libc::ENOTEMPTY,
+            libc::ELOOP,
+            libc::EOPNOTSUPP,
+        ]
+        .contains(&n)
+    })
+}
+
+/// Is `path` alone gone? Then somebody deleted it (files come and go in a folder in use), while a drive that was pulled
+/// out takes the folder with it.
+fn deleted(path: &Path) -> bool {
+    let missing =
+        |p: &Path| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    missing(path) && path.parent().is_some_and(|d| !missing(d))
 }
 
 pub(crate) enum Resolved {
@@ -89,6 +175,8 @@ pub(crate) struct Origin<'a> {
     pub mtime: Option<SystemTime>,
     /// `path` is a real file, so it may be the very file at the destination (hard link, bind mount)
     pub on_disk: bool,
+    /// a file with data, so `size` can be compared (that of a symlink is the length of its target)
+    pub regular: bool,
 }
 
 impl<'a> Origin<'a> {
@@ -98,12 +186,16 @@ impl<'a> Origin<'a> {
             size: md.len(),
             mtime: md.modified().ok(),
             on_disk: true,
+            regular: md.is_file(),
         }
     }
 }
 
 pub struct Progress {
+    /// dealt with: written, or left out
     pub bytes_done: AtomicU64,
+    /// the part of `bytes_done` that was not written (skipped, failed, only renamed): it says nothing about the speed
+    pub bytes_unwritten: AtomicU64,
     pub bytes_total: AtomicU64,
     pub items_done: AtomicU64,
     pub items_total: AtomicU64,
@@ -118,6 +210,21 @@ pub struct Progress {
     pub dir_policy: Mutex<DirPolicy>,
     /// Set by the worker while it waits for the user; the UI answers with [`Progress::resolve`].
     pub conflict: Mutex<Option<Conflict>>,
+    /// Set by the worker while it waits for the user: go on although space looks short? The UI answers with
+    /// [`Progress::continue_anyway`] or by cancelling.
+    pub no_space: Mutex<Option<NoSpace>>,
+    /// Set by the worker while it waits for the user: delete these for good instead? The UI answers with
+    /// [`Progress::answer_trash`].
+    pub trash_failed: Mutex<Option<Arc<Vec<TrashFailure>>>>,
+    trash_answer: Mutex<Option<bool>>,
+    /// Set by the worker while it waits for the user: these names cannot be stored at the destination; go on with the
+    /// rest? The UI answers with [`Progress::continue_anyway`] or by cancelling.
+    pub bad_names: Mutex<Option<Arc<Vec<PathBuf>>>>,
+    /// Set by the worker while it waits for the user; the UI answers with [`Progress::answer_failure`].
+    pub failure: Mutex<Option<Failure>>,
+    failure_answer: Mutex<Option<OnFailure>>,
+    /// Ask about failures and bad names? Otherwise they are only listed at the end.
+    ask_failures: AtomicBool,
     decision: Mutex<Option<(Decision, bool)>>,
     cv: Condvar,
 }
@@ -128,6 +235,7 @@ impl Progress {
     pub fn new(policy: Policy) -> Progress {
         Progress {
             bytes_done: 0.into(),
+            bytes_unwritten: 0.into(),
             bytes_total: 0.into(),
             items_done: 0.into(),
             items_total: 0.into(),
@@ -144,8 +252,39 @@ impl Progress {
                 DirPolicy::Merge
             }),
             conflict: Mutex::new(None),
+            no_space: Mutex::new(None),
+            trash_failed: Mutex::new(None),
+            trash_answer: Mutex::new(None),
+            bad_names: Mutex::new(None),
+            failure: Mutex::new(None),
+            failure_answer: Mutex::new(None),
+            ask_failures: false.into(),
             decision: Mutex::new(None),
             cv: Condvar::new(),
+        }
+    }
+    /// For an operation with a user in front of it, who can answer every question.
+    pub fn interactive() -> Progress {
+        Progress {
+            ask_failures: true.into(),
+            ..Progress::new(Policy::Ask)
+        }
+    }
+    /// `n` bytes need no writing any more.
+    pub(crate) fn unwritten(&self, n: u64) {
+        // in this order the speed never looks too high in between
+        self.bytes_unwritten.fetch_add(n, Relaxed);
+        self.bytes_done.fetch_add(n, Relaxed);
+    }
+    /// Bytes really written so far.
+    pub fn bytes_written(&self) -> u64 {
+        let done = self.bytes_done.load(Relaxed);
+        done.saturating_sub(self.bytes_unwritten.load(Relaxed))
+    }
+    /// `n` bytes were written for nothing: their file failed.
+    pub(crate) fn take_back(&self, n: u64) {
+        if !self.cancelled() {
+            self.bytes_done.fetch_sub(n, Relaxed);
         }
     }
     pub(crate) fn err(&self, msg: String) {
@@ -179,6 +318,136 @@ impl Progress {
     pub fn resolve(&self, d: Decision, all: bool) {
         *self.decision.lock().unwrap() = Some((d, all));
         self.cv.notify_all();
+    }
+
+    /// The operation waits for an answer.
+    pub fn waiting_for_user(&self) -> bool {
+        self.conflict.lock().unwrap().is_some()
+            || self.no_space.lock().unwrap().is_some()
+            || self.trash_failed.lock().unwrap().is_some()
+            || self.bad_names.lock().unwrap().is_some()
+            || self.failure.lock().unwrap().is_some()
+    }
+
+    /// Answers [`Progress::no_space`] or [`Progress::bad_names`]: go on.
+    pub fn continue_anyway(&self) {
+        *self.no_space.lock().unwrap() = None;
+        *self.bad_names.lock().unwrap() = None;
+    }
+
+    /// Shows `question` in `slot` until there is an `answer`; `None` when cancelled.
+    fn wait_answer<Q, A>(
+        &self,
+        question: Q,
+        slot: &Mutex<Option<Q>>,
+        answer: &Mutex<Option<A>>,
+    ) -> Option<A> {
+        *answer.lock().unwrap() = None;
+        *slot.lock().unwrap() = Some(question);
+        let got = loop {
+            if self.cancelled() {
+                break None;
+            }
+            let given = answer.lock().unwrap().take();
+            if given.is_some() {
+                break given;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        *slot.lock().unwrap() = None;
+        got
+    }
+
+    /// Shows `question` in `slot` until [`Progress::continue_anyway`]; false when cancelled.
+    fn wait_go_on<Q>(&self, question: Q, slot: &Mutex<Option<Q>>) -> bool {
+        *slot.lock().unwrap() = Some(question);
+        while slot.lock().unwrap().is_some() {
+            if self.cancelled() {
+                *slot.lock().unwrap() = None; // the question is gone
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !self.cancelled()
+    }
+
+    /// Answers [`Progress::failure`].
+    pub fn answer_failure(&self, a: OnFailure) {
+        *self.failure_answer.lock().unwrap() = Some(a);
+    }
+
+    /// Is the user asked about this failure? (See [`Progress::retry`].)
+    fn would_ask(&self, path: &Path, e: &io::Error) -> bool {
+        !self.cancelled() && self.ask_failures.load(Relaxed) && worth_retrying(e) && !deleted(path)
+    }
+
+    /// `path` failed with `e`: true to try it again. Otherwise the error is noted (unless cancelled), and the caller
+    /// goes on without `path`.
+    pub(crate) fn retry(&self, path: &Path, e: &io::Error) -> bool {
+        self.retry_or(path, e, "")
+    }
+
+    /// [`Progress::retry`]; `left_out` is added to the error: what giving up means.
+    pub(crate) fn retry_or(&self, path: &Path, e: &io::Error, left_out: &str) -> bool {
+        if self.cancelled() {
+            return false;
+        }
+        if self.would_ask(path, e) {
+            let f = Failure {
+                path: path.to_path_buf(),
+                error: e.to_string(),
+            };
+            match self.wait_answer(f, &self.failure, &self.failure_answer) {
+                Some(OnFailure::Retry) => return true,
+                Some(OnFailure::Skip) => {}
+                Some(OnFailure::SkipAll) => self.ask_failures.store(false, Relaxed),
+                None => return false,
+            }
+        }
+        self.err(format!("{}: {e}{left_out}", path.display()));
+        false
+    }
+
+    /// Does `what` until it works; `None` = given up, see [`Progress::retry`].
+    pub(crate) fn attempt<T>(
+        &self,
+        path: &Path,
+        mut what: impl FnMut() -> io::Result<T>,
+    ) -> Option<T> {
+        loop {
+            match what() {
+                Ok(v) => return Some(v),
+                Err(e) if self.retry(path, &e) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// The destination cannot store `names`: go on with the rest? (Each is reported when its turn comes.)
+    pub(crate) fn accept_bad_names(&self, names: Vec<PathBuf>) -> bool {
+        names.is_empty()
+            || !self.ask_failures.load(Relaxed)
+            || self.wait_go_on(Arc::new(names), &self.bad_names)
+    }
+
+    /// Answers [`Progress::trash_failed`]: delete these items permanently, or keep them.
+    pub fn answer_trash(&self, delete: bool) {
+        *self.trash_answer.lock().unwrap() = Some(delete);
+    }
+
+    /// Asks whether to delete `items` permanently, and waits; false when cancelled.
+    fn ask_trash(&self, items: Arc<Vec<TrashFailure>>) -> bool {
+        self.wait_answer(items, &self.trash_failed, &self.trash_answer)
+            .unwrap_or(false)
+    }
+
+    /// Space looks short: go on? Without someone to ask, that is an error.
+    pub(crate) fn accept_no_space(&self, n: NoSpace) -> bool {
+        if *self.policy.lock().unwrap() != Policy::Ask {
+            self.err(n.to_string());
+            return false;
+        }
+        self.wait_go_on(n, &self.no_space)
     }
 
     /// Shows `c` to the user and waits. A "Rename to" with an unusable name is sent back with a problem.
@@ -222,11 +491,16 @@ impl Progress {
             src_mtime: crate::entry::sane_time(o.mtime),
             dst_size: dm.as_ref().map(|m| m.len()).unwrap_or(0),
             dst_mtime: crate::entry::sane_time(dm.as_ref().and_then(|m| m.modified().ok())),
-            suggested: unique_name(dst)
+            suggested: unique_name(dst, is_dir)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             is_dir,
+            link_to: if is_dir {
+                fs::read_link(dst).ok()
+            } else {
+                None
+            },
             problem: None,
         }
     }
@@ -240,12 +514,19 @@ impl Progress {
             (Some(a), Some(b)) => a > b,
             _ => false,
         };
+        // how the size compares with that of the existing file, if both have one
+        let size = || {
+            let dm = fs::symlink_metadata(dst).ok()?;
+            (o.regular && dm.is_file()).then(|| o.size.cmp(&dm.len()))
+        };
         let policy = *self.policy.lock().unwrap();
         let d = match policy {
             Policy::Overwrite => Decision::Overwrite,
             Policy::Skip => Decision::Skip,
             Policy::Newer => Decision::Newer,
-            Policy::Rename => return Resolved::To(unique_name(dst)),
+            Policy::Larger => Decision::Larger,
+            Policy::Smaller => Decision::Smaller,
+            Policy::Rename => return Resolved::To(unique_name(dst, false)),
             Policy::Ask => {
                 let Some((d, all)) = self.question(Self::conflict_for(o, dst, false)) else {
                     return Resolved::Skip;
@@ -255,6 +536,8 @@ impl Progress {
                         Decision::Overwrite => Policy::Overwrite,
                         Decision::Skip => Policy::Skip,
                         Decision::Newer => Policy::Newer,
+                        Decision::Larger => Policy::Larger,
+                        Decision::Smaller => Policy::Smaller,
                         Decision::Rename(_) => Policy::Rename,
                     };
                 }
@@ -265,8 +548,10 @@ impl Progress {
             Decision::Overwrite => Resolved::Overwrite,
             Decision::Skip => Resolved::Skip,
             Decision::Newer if newer() => Resolved::Overwrite,
-            Decision::Newer => Resolved::Skip,
-            Decision::Rename(n) => Resolved::To(free_name(&dst.with_file_name(n))),
+            Decision::Larger if size() == Some(Ordering::Greater) => Resolved::Overwrite,
+            Decision::Smaller if size() == Some(Ordering::Less) => Resolved::Overwrite,
+            Decision::Newer | Decision::Larger | Decision::Smaller => Resolved::Skip,
+            Decision::Rename(n) => Resolved::To(free_name(&dst.with_file_name(n), false)),
         }
     }
 
@@ -276,50 +561,56 @@ impl Progress {
         let d = match policy {
             DirPolicy::Merge => return Resolved::Overwrite,
             DirPolicy::Skip => return Resolved::Skip,
-            DirPolicy::Rename => return Resolved::To(unique_name(dst)),
+            DirPolicy::Rename => return Resolved::To(unique_name(dst, true)),
             DirPolicy::Ask => {
                 let Some((d, all)) = self.question(Self::conflict_for(o, dst, true)) else {
                     return Resolved::Skip;
                 };
                 if all {
                     *self.dir_policy.lock().unwrap() = match d {
-                        Decision::Overwrite | Decision::Newer => DirPolicy::Merge,
                         Decision::Skip => DirPolicy::Skip,
                         Decision::Rename(_) => DirPolicy::Rename,
+                        _ => DirPolicy::Merge,
                     };
                 }
                 d
             }
         };
         match d {
-            Decision::Overwrite | Decision::Newer => Resolved::Overwrite,
             Decision::Skip => Resolved::Skip,
-            Decision::Rename(n) => Resolved::To(free_name(&dst.with_file_name(n))),
+            Decision::Rename(n) => Resolved::To(free_name(&dst.with_file_name(n), true)),
+            _ => Resolved::Overwrite,
         }
     }
 }
 
 /// `t`, or a numbered variant of it when `t` is taken.
-fn free_name(t: &Path) -> PathBuf {
+fn free_name(t: &Path, is_dir: bool) -> PathBuf {
     if fsx::exists(t) {
-        unique_name(t)
+        unique_name(t, is_dir)
     } else {
         t.to_path_buf()
     }
 }
 
-/// `name (1).ext`, `name (2).ext`, ... — the first variant that does not exist.
-pub fn unique_name(p: &Path) -> PathBuf {
-    let stem = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let ext = p
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
+/// `name (1).ext`, `name (2).ext`, ... — the first variant that does not exist. The name of a folder has no
+/// extension: `my.app v1.2 (1)`.
+pub fn unique_name(p: &Path, is_dir: bool) -> PathBuf {
+    let (stem, ext) = if is_dir {
+        (p.file_name(), None)
+    } else {
+        (p.file_stem(), p.extension())
+    };
     (1..)
-        .map(|i| p.with_file_name(format!("{stem} ({i}){ext}")))
+        .map(|i| {
+            let mut name = stem.unwrap_or_default().to_os_string();
+            name.push(format!(" ({i})"));
+            if let Some(e) = ext {
+                name.push(".");
+                name.push(e);
+            }
+            p.with_file_name(name)
+        })
         .find(|c| !fsx::exists(c))
         .unwrap()
 }
@@ -484,14 +775,22 @@ pub fn clean_stale_parts(dir: &Path) -> usize {
     n
 }
 
-/// Target path of `src` for a copy/move into `dest`.
+/// Target path of `src` for a copy/move into `dest`. A `dest` that ends with `/`, or that is for several files, is a
+/// folder, also when it does not exist yet (it is created then).
 fn target_for(src: &Path, dest: &Path, multiple: bool) -> Result<PathBuf, String> {
     let name = src
         .file_name()
         .ok_or_else(|| format!("{}: invalid name", src.display()))?;
     if dest.is_dir() {
+        return Ok(dest.join(name));
+    }
+    let as_folder = dest.as_os_str().as_encoded_bytes().ends_with(b"/");
+    // without the slash: `file/` does not "exist" when `file` is a file
+    let taken = fsx::exists(&dest.components().collect::<PathBuf>());
+    // several files need a folder: if there is nothing yet, that is what the name is for
+    if (as_folder || multiple) && !taken {
         Ok(dest.join(name))
-    } else if !multiple {
+    } else if !multiple && !as_folder {
         Ok(dest.to_path_buf())
     } else {
         Err(format!(
@@ -515,6 +814,8 @@ fn resolved_target(target: &Path) -> Option<PathBuf> {
 struct Walk {
     ancestors: Vec<(u64, u64)>,
     skip: HashSet<(u64, u64)>,
+    /// the destination is a FAT or exFAT drive
+    dos: bool,
 }
 
 fn run(kind: OpKind, sources: &[PathBuf], dest: Option<&Path>, p: &Progress) {
@@ -538,8 +839,21 @@ fn run(kind: OpKind, sources: &[PathBuf], dest: Option<&Path>, p: &Progress) {
             }
             p.bytes_total.store(sizes.iter().sum(), Relaxed);
             if let Err(e) = check_space(kind, sources, &sizes, dest) {
-                p.err(e);
-                return;
+                if !p.accept_no_space(e) {
+                    return;
+                }
+            }
+            let dos = existing_anchor(dest).is_some_and(|d| fsx::has_dos_names(&d));
+            if dos {
+                let mut bad = vec![];
+                for s in sources {
+                    if let Ok(t) = target_for(s, dest, sources.len() > 1) {
+                        find_dos_problems(s, &t, p, &mut bad);
+                    }
+                }
+                if p.cancelled() || !p.accept_bad_names(bad) {
+                    return;
+                }
             }
             for (src, size) in sources.iter().zip(sizes) {
                 p.pause_point();
@@ -547,46 +861,12 @@ fn run(kind: OpKind, sources: &[PathBuf], dest: Option<&Path>, p: &Progress) {
                     break;
                 }
                 p.set_current(src);
-                let target = match target_for(src, dest, sources.len() > 1) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        p.err(e);
-                        continue;
-                    }
-                };
-                let src_canon = fs::canonicalize(src).ok();
-                let is_dir = fs::symlink_metadata(src)
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false);
-                if let (true, Some(a), Some(b)) = (is_dir, &src_canon, resolved_target(&target)) {
-                    // also when the target folder (or some of its parents) does not exist yet
-                    if b != *a && b.starts_with(a) {
-                        p.err(format!(
-                            "{}: cannot copy/move a directory into itself",
-                            src.display()
-                        ));
-                        continue;
-                    }
-                }
-                if src_canon.is_some() && fs::canonicalize(&target).ok() == src_canon {
-                    p.err(format!(
-                        "{}: source and destination are the same",
-                        src.display()
-                    ));
-                    continue;
-                }
-                // a folder that does not exist yet is created, for files as well as for folders
-                if fs::symlink_metadata(src).is_ok() {
-                    if let Some(Err(e)) = target.parent().map(fs::create_dir_all) {
-                        p.err(format!("{}: {e}", target.display()));
-                        continue;
-                    }
-                }
-                let mut walk = Walk::default();
-                if kind == OpKind::Move {
-                    move_one(src, &target, Some(size), p, &mut walk)
-                } else {
-                    copy_tree(src, &target, false, p, &mut walk)
+                let before = p.bytes_done.load(Relaxed);
+                copy_or_move_one(kind, src, dest, sources.len() > 1, size, dos, p);
+                // whatever was left out inside: nothing is left to do for this one
+                let done = p.bytes_done.load(Relaxed).saturating_sub(before);
+                if !p.cancelled() {
+                    p.unwritten(size.saturating_sub(done));
                 }
                 p.items_done.fetch_add(1, Relaxed);
             }
@@ -601,6 +881,7 @@ fn run(kind: OpKind, sources: &[PathBuf], dest: Option<&Path>, p: &Progress) {
             } else {
                 HashSet::new()
             };
+            let mut not_trashed = vec![];
             for src in sources {
                 p.pause_point();
                 if p.cancelled() {
@@ -609,13 +890,134 @@ fn run(kind: OpKind, sources: &[PathBuf], dest: Option<&Path>, p: &Progress) {
                 p.set_current(src);
                 if kind == OpKind::Trash {
                     if let Err(e) = trash_one(src) {
-                        p.err(format!("{}: {}", src.display(), e));
+                        match fs::symlink_metadata(src) {
+                            Ok(m) => not_trashed.push(TrashFailure {
+                                path: src.clone(),
+                                error: e.to_string(),
+                                id: (m.dev(), m.ino()),
+                            }),
+                            // not there: nothing to delete either
+                            Err(_) => p.err(format!("{}: {e}", src.display())),
+                        }
                     }
                 } else {
                     delete_tree(src, &mounts, p);
                 }
                 p.items_done.fetch_add(1, Relaxed);
             }
+            if !not_trashed.is_empty() {
+                delete_instead(not_trashed, p);
+            }
+        }
+    }
+}
+
+/// Copies or moves one chosen item into (or to) `dest`; `size` is that of the whole tree.
+fn copy_or_move_one(
+    kind: OpKind,
+    src: &Path,
+    dest: &Path,
+    multiple: bool,
+    size: u64,
+    dos: bool,
+    p: &Progress,
+) {
+    let target = match target_for(src, dest, multiple) {
+        Ok(t) => t,
+        Err(e) => {
+            p.err(e);
+            return;
+        }
+    };
+    let src_canon = fs::canonicalize(src).ok();
+    let is_dir = fs::symlink_metadata(src)
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if let (true, Some(a), Some(b)) = (is_dir, &src_canon, resolved_target(&target)) {
+        // also when the target folder (or some of its parents) does not exist yet
+        if b != *a && b.starts_with(a) {
+            p.err(format!(
+                "{}: cannot copy/move a directory into itself",
+                src.display()
+            ));
+            return;
+        }
+    }
+    if src_canon.is_some() && fs::canonicalize(&target).ok() == src_canon {
+        p.err(format!(
+            "{}: source and destination are the same",
+            src.display()
+        ));
+        return;
+    }
+    // a folder that does not exist yet is created, for files as well as for folders
+    if fs::symlink_metadata(src).is_ok() {
+        let parent = target.parent().unwrap_or(&target);
+        if p.attempt(&target, || fs::create_dir_all(parent)).is_none() {
+            return;
+        }
+    }
+    let mut walk = Walk {
+        dos,
+        ..Walk::default()
+    };
+    if kind == OpKind::Move {
+        move_one(src, &target, Some(size), p, &mut walk)
+    } else {
+        copy_tree(src, &target, false, p, &mut walk)
+    }
+}
+
+/// Collects what is in the tree `src` under a name that FAT cannot store when it becomes `dst`.
+fn find_dos_problems(src: &Path, dst: &Path, p: &Progress, out: &mut Vec<PathBuf>) {
+    p.pause_point();
+    if p.cancelled() {
+        return;
+    }
+    if dst.file_name().is_some_and(fsx::bad_dos_name) {
+        out.push(src.to_path_buf()); // with everything in it
+        return;
+    }
+    if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir()) {
+        for e in fs::read_dir(src).into_iter().flatten().flatten() {
+            find_dos_problems(&e.path(), &dst.join(e.file_name()), p, out);
+        }
+    }
+}
+
+/// Reports a name the destination cannot store.
+fn refuse_dos_name(src: &Path, dst: &Path, p: &Progress, walk: &Walk) -> bool {
+    let bad = walk.dos && dst.file_name().is_some_and(fsx::bad_dos_name);
+    if bad {
+        p.err(format!("{}: {}", src.display(), fsx::DOS_NAME_PROBLEM));
+    }
+    bad
+}
+
+/// The trash did not take `items` (a drive without one, no rights, a full disk): asks whether to delete them for good.
+fn delete_instead(items: Vec<TrashFailure>, p: &Progress) {
+    let items = Arc::new(items);
+    let can_ask = *p.policy.lock().unwrap() == Policy::Ask;
+    if !(can_ask && p.ask_trash(items.clone())) {
+        for i in items.iter() {
+            p.err(format!("{}: {}", i.path.display(), i.error));
+        }
+        return;
+    }
+    let mounts = crate::drives::mount_points();
+    for i in items.iter() {
+        p.pause_point();
+        if p.cancelled() {
+            break;
+        }
+        p.set_current(&i.path);
+        // the answer may have taken a while
+        match fs::symlink_metadata(&i.path) {
+            Ok(m) if (m.dev(), m.ino()) != i.id => p.err(format!(
+                "{}: replaced by something else in the meantime - not deleted",
+                i.path.display()
+            )),
+            _ => delete_tree(&i.path, &mounts, p),
         }
     }
 }
@@ -714,7 +1116,7 @@ fn delete_dir(dir: &Path, dev: u64, mounts: &HashSet<PathBuf>, p: &Progress) -> 
 }
 
 /// Nearest existing folder at or above `p`.
-fn existing_anchor(p: &Path) -> Option<PathBuf> {
+pub(crate) fn existing_anchor(p: &Path) -> Option<PathBuf> {
     let mut cur = p.to_path_buf();
     loop {
         if cur.is_dir() {
@@ -733,7 +1135,7 @@ fn check_space(
     sources: &[PathBuf],
     sizes: &[u64],
     dest: &Path,
-) -> Result<(), String> {
+) -> Result<(), NoSpace> {
     let Some(anchor) = existing_anchor(dest) else {
         return Ok(());
     };
@@ -760,11 +1162,7 @@ fn check_space(
         return Ok(());
     }
     match crate::entry::disk_space(&anchor) {
-        Some((free, _)) if needed > free => Err(format!(
-            "Not enough free space on the destination: {} needed, {} free",
-            crate::entry::format_size(needed),
-            crate::entry::format_size(free)
-        )),
+        Some((free, _)) if needed > free => Err(NoSpace { needed, free }),
         _ => Ok(()),
     }
 }
@@ -775,23 +1173,28 @@ fn move_one(src: &Path, target: &Path, size: Option<u64>, p: &Progress, walk: &m
     if p.cancelled() {
         return;
     }
-    match fsx::rename_noreplace(src, target) {
-        Ok(()) => {
-            // measured only now: a nested item that ends up copied (another filesystem) is counted while
-            // copying, and walking it up front at every level would stat each file once per parent folder
-            let size = size.unwrap_or_else(|| tree_size(target, p));
-            p.bytes_done.fetch_add(size, Relaxed);
+    if refuse_dos_name(src, target, p, walk) {
+        return;
+    }
+    loop {
+        match fsx::rename_noreplace(src, target) {
+            Ok(()) => {
+                // measured only now: a nested item that ends up copied (another filesystem) is counted while
+                // copying, and walking it up front at every level would stat each file once per parent folder
+                return p.unwritten(size.unwrap_or_else(|| tree_size(target, p)));
+            }
+            // the target exists (merge folders / resolve file conflicts) or is on another filesystem
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::CrossesDevices
+                ) || e.raw_os_error() == Some(libc::ENOTEMPTY) =>
+            {
+                return copy_tree(src, target, true, p, walk)
+            }
+            Err(e) if p.retry(src, &e) => {}
+            Err(_) => return,
         }
-        // the target exists (merge folders / resolve file conflicts) or is on another filesystem
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::AlreadyExists | io::ErrorKind::CrossesDevices
-            ) || e.raw_os_error() == Some(libc::ENOTEMPTY) =>
-        {
-            copy_tree(src, target, true, p, walk)
-        }
-        Err(e) => p.err(format!("{}: {}", src.display(), e)),
     }
 }
 
@@ -800,17 +1203,36 @@ fn copy_tree(src: &Path, dst: &Path, remove_src: bool, p: &Progress, walk: &mut 
     if p.cancelled() {
         return;
     }
-    let md = match fs::symlink_metadata(src) {
-        Ok(m) => m,
-        Err(e) => {
-            p.err(format!("{}: {}", src.display(), e));
-            return;
-        }
+    if refuse_dos_name(src, dst, p, walk) {
+        return;
+    }
+    let Some(md) = p.attempt(src, || fs::symlink_metadata(src)) else {
+        return;
     };
     if md.is_dir() {
         copy_dir(src, dst, &md, remove_src, p, walk)
     } else {
         copy_entry(src, dst, &md, remove_src, p)
+    }
+}
+
+/// The names in the folder `dir`. All are read before anything is done with them, so that a failure in the middle can be
+/// tried again. Given up, it is reported with `left_out`, and the names read so far are returned.
+pub(crate) fn list_dir(dir: &Path, p: &Progress, left_out: &str) -> Vec<OsString> {
+    loop {
+        let mut names = vec![];
+        let r = fs::read_dir(dir).and_then(|rd| {
+            for e in rd {
+                #[cfg(test)]
+                tests::break_listing(names.len())?;
+                names.push(e?.file_name());
+            }
+            Ok(())
+        });
+        match r {
+            Err(e) if p.retry_or(dir, &e, left_out) => {}
+            _ => return names,
+        }
     }
 }
 
@@ -841,14 +1263,15 @@ fn copy_dir(
         match fs::create_dir(&dst) {
             Ok(()) => break true,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                match fs::symlink_metadata(&dst) {
-                    Ok(m) if m.is_dir() => {}
+                // a symlink to a folder is a folder too; the question says where it leads
+                let found = match fs::metadata(&dst) {
+                    Ok(m) if m.is_dir() => (m.dev(), m.ino()),
                     _ => {
                         p.err(format!("{}: exists and is not a directory", dst.display()));
                         return;
                     }
-                }
-                if same_file(src, &dst) {
+                };
+                if found == id {
                     p.err(format!(
                         "{}: source and destination are the same folder",
                         src.display()
@@ -859,52 +1282,37 @@ fn copy_dir(
                     Resolved::Overwrite => break false,
                     Resolved::Skip => {
                         p.skipped.fetch_add(1, Relaxed);
-                        p.bytes_done.fetch_add(tree_size(src, p), Relaxed);
+                        p.unwritten(tree_size(src, p));
                         return;
                     }
                     Resolved::To(t) => dst = t,
                 }
             }
-            Err(e) => {
-                p.err(format!("{}: {}", dst.display(), e));
-                return;
-            }
+            Err(e) if p.retry(&dst, &e) => {}
+            Err(_) => return,
         }
     };
-    if let Ok(m) = fs::symlink_metadata(&dst) {
-        // never read the folder we are writing (copy into a subfolder of itself)
+    if let Ok(m) = fs::metadata(&dst) {
+        // never read the folder we are writing (copy into a subfolder of itself, also through a symlink)
         walk.skip.insert((m.dev(), m.ino()));
     }
     walk.ancestors.push(id);
-    match fs::read_dir(src) {
-        Ok(rd) => {
-            for e in rd {
-                if p.cancelled() {
-                    break;
-                }
-                let e = match e {
-                    Ok(e) => e,
-                    Err(err) => {
-                        // an entry that cannot be read must not vanish silently from the copy
-                        p.err(format!("{}: {err} (some items not copied)", src.display()));
-                        continue;
-                    }
-                };
-                let child = e.path();
-                if let Ok(cm) = fs::symlink_metadata(&child) {
-                    if walk.skip.contains(&(cm.dev(), cm.ino())) {
-                        continue;
-                    }
-                }
-                let to = dst.join(e.file_name());
-                if remove_src {
-                    move_one(&child, &to, None, p, walk);
-                } else {
-                    copy_tree(&child, &to, false, p, walk);
-                }
+    for name in list_dir(src, p, " (some items not copied)") {
+        if p.cancelled() {
+            break;
+        }
+        let child = src.join(&name);
+        if let Ok(cm) = fs::symlink_metadata(&child) {
+            if walk.skip.contains(&(cm.dev(), cm.ino())) {
+                continue;
             }
         }
-        Err(e) => p.err(format!("{}: {}", src.display(), e)),
+        let to = dst.join(&name);
+        if remove_src {
+            move_one(&child, &to, None, p, walk);
+        } else {
+            copy_tree(&child, &to, false, p, walk);
+        }
     }
     walk.ancestors.pop();
     if created {
@@ -925,17 +1333,155 @@ fn copy_dir(
     }
 }
 
-/// Copies (or moves) a file or symlink.
+/// Makes `dst` a symlink like `src`, with its time (and owner, for a move).
+fn copy_link(src: &Path, dst: &Path, md: &fs::Metadata, keep_owner: bool) -> io::Result<()> {
+    std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
+    // like for files, what the filesystem or the user's rights do not allow is left as it is
+    if keep_owner {
+        let _ = std::os::unix::fs::lchown(dst, Some(md.uid()), Some(md.gid()))
+            .or_else(|_| std::os::unix::fs::lchown(dst, None, Some(md.gid())));
+    }
+    let _ = md.modified().and_then(|t| fsx::set_link_time(dst, t));
+    Ok(())
+}
+
+/// An unfinished copy under its temporary name, kept while the user is asked whether to try again.
+struct Part {
+    path: PathBuf,
+    /// bytes copied so far, all counted in the progress
+    copied: u64,
+    /// size and time of the source it was copied from
+    of: (u64, i64, i64),
+    /// what is copied is safely on the disk: the next try may go on from there
+    durable: bool,
+}
+
+/// Smaller copies start again: going on is not worth waiting for the disk.
+const WORTH_KEEPING: u64 = 8 << 20;
+
+impl Part {
+    fn source_id(md: &fs::Metadata) -> (u64, i64, i64) {
+        (md.len(), md.mtime(), md.mtime_nsec())
+    }
+
+    /// Creates the empty file, private until complete: half-written data of a private file is never readable by others.
+    fn create(path: PathBuf, md: &fs::Metadata) -> io::Result<(Part, fs::File)> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let w = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let part = Part {
+            path,
+            copied: 0,
+            of: Part::source_id(md),
+            durable: false,
+        };
+        Ok((part, w))
+    }
+
+    /// Opens the file to go on writing where it stopped, with `r`, the source, at the same place. `None` when it has to
+    /// start again: the source is another one now, or the copy is not what it was. `Err`: the source cannot be read.
+    fn reopen(&self, r: &mut fs::File, md: &fs::Metadata) -> io::Result<Option<fs::File>> {
+        use std::os::unix::fs::FileExt;
+        if !self.durable || self.of != Part::source_id(md) {
+            return Ok(None);
+        }
+        // the end of the copy must still be that of the source
+        let n = self.copied.min(1 << 20);
+        let mut end = vec![0; n as usize];
+        r.read_exact_at(&mut end, self.copied - n)?;
+        let w = self.reopen_copy(&end).ok();
+        if w.is_some() {
+            r.seek(io::SeekFrom::Start(self.copied))?;
+        }
+        Ok(w)
+    }
+
+    /// The copy, ready to be written to, if it ends with `end`.
+    fn reopen_copy(&self, end: &[u8]) -> io::Result<fs::File> {
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        let mut w = fs::File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.path)?;
+        let mut there = vec![0; end.len()];
+        w.read_exact_at(&mut there, self.copied - end.len() as u64)?;
+        if there != end {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // a failed write may have left more than was counted
+        w.set_len(self.copied)?;
+        w.seek(io::SeekFrom::Start(self.copied))?;
+        Ok(w)
+    }
+
+    fn discard(self, p: &Progress) {
+        let _ = fs::remove_file(&self.path);
+        p.take_back(self.copied);
+    }
+}
+
+/// Copies (or moves) a file or symlink; what fails is tried again if the user wants.
 fn copy_entry(src: &Path, dst: &Path, md: &fs::Metadata, remove_src: bool, p: &Progress) {
+    let mut part = None;
+    let done = copy_entry_with(src, dst, md, remove_src, &mut part, p);
+    // left over: given up, cancelled, or skipped after all
+    if let Some(part) = part {
+        part.discard(p);
+    }
+    if let Err(size) = done {
+        p.unwritten(size);
+    }
+}
+
+/// [`copy_entry`]; what is in `part` in the end is of no use any more. `Err` is the size of a file given up.
+fn copy_entry_with(
+    src: &Path,
+    dst: &Path,
+    md: &fs::Metadata,
+    remove_src: bool,
+    part: &mut Option<Part>,
+    p: &Progress,
+) -> Result<(), u64> {
+    let (mut dst, mut replace) = (dst.to_path_buf(), false);
+    let mut md = md.clone();
+    loop {
+        match try_copy_entry(src, &mut dst, &mut replace, &md, remove_src, part, p) {
+            Ok(()) => return Ok(()),
+            Err(e) if p.retry(src, &e) => {}
+            Err(_) => return Err(md.len()),
+        }
+        // the file may have changed since
+        match p.attempt(src, || fs::symlink_metadata(src)) {
+            Some(m) => md = m,
+            None => return Err(md.len()),
+        }
+    }
+}
+
+/// One try of [`copy_entry`]. `dst` and `replace` keep the user's answer about an existing file for the next one, and
+/// `part` what was copied.
+/// `Err` is a failure that is not reported yet.
+fn try_copy_entry(
+    src: &Path,
+    dst: &mut PathBuf,
+    replace: &mut bool,
+    md: &fs::Metadata,
+    remove_src: bool,
+    part: &mut Option<Part>,
+    p: &Progress,
+) -> io::Result<()> {
     // opening a pipe blocks until somebody writes to it, and a device may never end
     if !md.is_file() && !md.file_type().is_symlink() {
         p.err(format!(
             "{}: not copied (pipe, socket or device)",
             src.display()
         ));
-        return;
+        return Ok(());
     }
-    let mut dst = dst.to_path_buf();
     if md.is_file() {
         if let Some(max) = dst.parent().and_then(fsx::max_file_size) {
             if md.len() > max {
@@ -943,61 +1489,88 @@ fn copy_entry(src: &Path, dst: &Path, md: &fs::Metadata, remove_src: bool, p: &P
                     "{}: too big for the destination filesystem (FAT: 4 GiB per file at most)",
                     src.display()
                 ));
-                return;
+                p.unwritten(md.len());
+                return Ok(());
             }
         }
     }
-    let mut replace = false;
     let origin = Origin::of(src, md);
-    if fsx::exists(&dst) && !resolve_existing(&origin, &mut dst, &mut replace, p) {
-        return;
+    if !*replace && fsx::exists(dst) && !resolve_existing(&origin, dst, replace, p) {
+        return Ok(());
     }
     p.set_current(src);
     // a move within one filesystem renames the file itself (after a conflict was resolved)
     if remove_src {
-        match place(src, &mut dst, &mut replace, &origin, p) {
+        match place(src, dst, replace, &origin, p) {
             Ok(true) => {
-                p.bytes_done.fetch_add(md.len(), Relaxed);
-                return;
+                p.unwritten(md.len());
+                return Ok(());
             }
-            Ok(false) => return, // skipped (counted by `resolve_existing`)
+            Ok(false) => return Ok(()), // skipped (counted by `resolve_existing`)
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {} // copy + delete below
-            Err(e) => return p.err(format!("{}: {}", src.display(), e)),
+            Err(e) => return Err(e),
         }
     }
     // the data goes to a temporary name first, so a cancelled or failed copy leaves an existing `dst` intact
-    let part = part_path(&dst);
-    let r = if md.file_type().is_symlink() {
-        fs::read_link(src).and_then(|t| std::os::unix::fs::symlink(t, &part))
-    } else {
-        // durable before a source is deleted or an old file is dropped
-        copy_file(src, &part, md, p, remove_src || replace, remove_src)
-    };
-    let placed = r.and_then(|()| place(&part, &mut dst, &mut replace, &origin, p));
-    match placed {
-        Ok(true) => {}
-        Ok(false) => {
-            let _ = fs::remove_file(&part); // skipped after all
-            return;
+    if md.file_type().is_symlink() {
+        let path = part_path(dst);
+        let r = copy_link(src, &path, md, remove_src)
+            .and_then(|()| place(&path, dst, replace, &origin, p));
+        if !matches!(r, Ok(true)) {
+            let _ = fs::remove_file(&path); // skipped after all, or failed
+            return r.map(|_| ());
         }
-        Err(e) => {
-            let _ = fs::remove_file(&part);
-            if !p.cancelled() {
-                p.err(format!("{}: {}", src.display(), e));
+    } else {
+        let mut r = fs::File::open(src)?;
+        // (an error here keeps the part for the next try)
+        let kept = match part {
+            Some(k) => k.reopen(&mut r, md)?,
+            None => None,
+        };
+        let w = match kept {
+            Some(w) => w,
+            None => {
+                if let Some(old) = part.take() {
+                    old.discard(p);
+                }
+                let (new, w) = Part::create(part_path(dst), md)?;
+                *part = Some(new);
+                w
             }
-            return;
+        };
+        let Some(this) = part.as_mut() else {
+            return Err(io::Error::other("internal error: no copy"));
+        };
+        this.durable = false;
+        // durable before a source is deleted or an old file is dropped
+        let sync = remove_src || *replace;
+        let placed = copy_data(&r, &w, this, md, p)
+            .and_then(|()| finish_file(src, &w, &this.path, md, sync, remove_src))
+            .and_then(|()| place(&this.path, dst, replace, &origin, p));
+        match placed {
+            Ok(true) => *part = None,
+            Ok(false) => return Ok(()), // skipped after all
+            Err(e) => {
+                // A destination that is gone may have lost what it only promised to write. After an error of its own
+                // in `finish_file`, this second look could miss it, so that starts again.
+                this.durable = this.copied >= WORTH_KEEPING
+                    && this.copied < md.len()
+                    && p.would_ask(src, &e)
+                    && w.sync_all().is_ok();
+                return Err(e);
+            }
         }
     }
-    if remove_src || replace {
+    if remove_src || *replace {
         if let Some(d) = dst.parent() {
             fsx::sync_dir(d);
         }
     }
     if remove_src {
-        if let Err(e) = fs::remove_file(src) {
-            p.err(format!("{}: {}", src.display(), e));
-        }
+        // the copy is complete: only this step is tried again
+        p.attempt(src, || fs::remove_file(src));
     }
+    Ok(())
 }
 
 /// Renames `staged` to `dst`: replacing only when `replace`, otherwise asking again when something appeared
@@ -1058,7 +1631,7 @@ pub(crate) fn resolve_existing(
         match p.ask(o, dst) {
             Resolved::Skip => {
                 p.skipped.fetch_add(1, Relaxed);
-                p.bytes_done.fetch_add(o.size, Relaxed);
+                p.unwritten(o.size);
                 return false;
             }
             Resolved::Overwrite => {
@@ -1114,48 +1687,54 @@ fn copy_xattrs(src: &Path, dst: &Path) {
     }
 }
 
-fn copy_file(
-    src: &Path,
-    dst: &Path,
+/// Copies what is left of `r` to `w`, counting it in `part`.
+fn copy_data(
+    r: &fs::File,
+    mut w: &fs::File,
+    part: &mut Part,
     md: &fs::Metadata,
     p: &Progress,
-    sync: bool,
-    keep_owner: bool,
 ) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let r = fs::File::open(src)?;
-    // private until complete: half-written data of a private file is never readable by others
-    let mut w = fs::File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dst)?;
     // between two files `io::copy` lets the kernel move the data (copy_file_range), which can share blocks
     // instead of copying them on btrfs and XFS. Going in chunks keeps progress, pause and cancel working.
     const CHUNK: u64 = 4 << 20;
-    let mut copied = 0u64;
     loop {
         p.pause_point();
         if p.cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        let n = io::copy(&mut (&r).take(CHUNK), &mut w)?;
+        #[cfg(test)]
+        tests::break_copy(part.copied)?;
+        let n = io::copy(&mut r.take(CHUNK), &mut w)?;
         if n == 0 {
             break;
         }
-        copied += n;
+        part.copied += n;
         p.bytes_done.fetch_add(n, Relaxed);
     }
-    if copied < md.len() {
+    if part.copied < md.len() {
         return Err(io::Error::other(format!(
-            "the file got shorter while it was copied ({copied} of {} bytes) - not copied",
+            "the file got shorter while it was copied ({} of {} bytes) - not copied",
+            part.copied,
             md.len()
         )));
     }
+    Ok(())
+}
+
+/// Gives the complete copy `w` (at `dst`) what else belongs to a file: owner, attributes, permissions, time.
+fn finish_file(
+    src: &Path,
+    w: &fs::File,
+    dst: &Path,
+    md: &fs::Metadata,
+    sync: bool,
+    keep_owner: bool,
+) -> io::Result<()> {
     if keep_owner {
         // a move keeps the owner where allowed (as a normal user: at least the group, if we are in it)
-        let _ = std::os::unix::fs::fchown(&w, Some(md.uid()), Some(md.gid()))
-            .or_else(|_| std::os::unix::fs::fchown(&w, None, Some(md.gid())));
+        let _ = std::os::unix::fs::fchown(w, Some(md.uid()), Some(md.gid()))
+            .or_else(|_| std::os::unix::fs::fchown(w, None, Some(md.gid())));
     }
     copy_xattrs(src, dst);
     // setuid / setgid mean "run as the owner": they stay only while the owner does (a move that could keep it),
@@ -1179,7 +1758,7 @@ fn copy_file(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn wait(p: &Progress) {
         while !p.finished.load(Relaxed) {
@@ -1225,6 +1804,160 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&d);
         }
+    }
+
+    /// `newdir/` is a folder to create, for one file as well as for several.
+    #[test]
+    fn a_target_with_a_slash_is_a_folder() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let d = tmp("slash");
+            setup(&d);
+            fs::write(d.join("src/c.txt"), "c").unwrap();
+            let go = |from: &[&str], to: &str| {
+                let from = from.iter().map(|f| d.join("src").join(f)).collect();
+                let p = spawn(kind, from, Some(d.join(to)), Policy::Skip);
+                wait(&p);
+                let errors = p.errors.lock().unwrap().clone();
+                errors
+            };
+            let text = |f: &str| fs::read_to_string(d.join(f)).unwrap();
+            assert_eq!(go(&["a.txt"], "one/new/"), [""; 0], "{kind:?}");
+            assert_eq!(text("one/new/a.txt"), "hello");
+            fs::write(d.join("src/a.txt"), "hello").unwrap();
+            assert_eq!(go(&["a.txt", "c.txt", "sub"], "many/"), [""; 0], "{kind:?}");
+            assert_eq!(text("many/c.txt"), "c");
+            assert_eq!(text("many/sub/b.txt"), "world");
+            // a file is not a folder, whatever is typed after it
+            fs::write(d.join("src/a.txt"), "hello").unwrap();
+            fs::write(d.join("file"), "keep").unwrap();
+            assert!(go(&["a.txt"], "file/")[0].contains("not a directory"));
+            // several files go into a folder, also without the slash
+            fs::write(d.join("src/c.txt"), "c").unwrap();
+            assert!(go(&["a.txt", "c.txt"], "file")[0].contains("not a directory"));
+            assert_eq!(go(&["a.txt", "c.txt"], "both"), [""; 0], "{kind:?}");
+            assert_eq!(
+                (text("both/a.txt"), text("both/c.txt")),
+                ("hello".into(), "c".into())
+            );
+            fs::write(d.join("src/a.txt"), "hello").unwrap();
+            assert_eq!(text("file"), "keep");
+            assert_eq!(text("src/a.txt"), "hello", "the source stays");
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_folder_merges_into_a_symlinked_folder() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let d = tmp("dirlink");
+            setup(&d);
+            fs::create_dir(d.join("real")).unwrap();
+            fs::write(d.join("real/old"), "old").unwrap();
+            let link = d.join("dst/src");
+            std::os::unix::fs::symlink("../real", &link).unwrap();
+            let p = spawn(kind, vec![d.join("src")], Some(d.join("dst")), Policy::Ask);
+            let c = loop {
+                if let Some(c) = p.conflict.lock().unwrap().clone() {
+                    break c;
+                }
+                assert!(!p.finished.load(Relaxed), "{:?}", p.errors.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(c.is_dir);
+            assert_eq!(c.link_to.as_deref(), Some(Path::new("../real")));
+            p.resolve(Decision::Overwrite, false);
+            wait(&p);
+            assert_eq!(*p.errors.lock().unwrap(), [""; 0]);
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(
+                fs::read_to_string(d.join("real/sub/b.txt")).unwrap(),
+                "world"
+            );
+            assert_eq!(fs::read_to_string(d.join("real/old")).unwrap(), "old");
+            assert_eq!(d.join("src").exists(), kind == OpKind::Copy);
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The link leads back to the source, or into it: nothing is lost and it does not go on forever.
+    #[test]
+    fn a_symlink_back_to_the_source_is_harmless() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            for to in ["../src", "../src/sub"] {
+                let d = tmp("linkback");
+                setup(&d);
+                std::os::unix::fs::symlink(to, d.join("dst/src")).unwrap();
+                let p = spawn(
+                    kind,
+                    vec![d.join("src")],
+                    Some(d.join("dst")),
+                    Policy::Overwrite,
+                );
+                wait(&p);
+                let text = |f: &str| fs::read_to_string(d.join(f)).unwrap_or_default();
+                assert_eq!(text("src/sub/b.txt"), "world", "{kind:?} {to}");
+                let a = text("src/a.txt") + &text("src/sub/a.txt");
+                assert!(a.contains("hello"), "{kind:?} {to}");
+                assert!(!d.join("src/sub/sub").exists(), "{kind:?} {to}");
+                let _ = fs::remove_dir_all(&d);
+            }
+        }
+    }
+
+    #[test]
+    fn numbered_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tmp("numbered");
+        let name = |n: &[u8], is_dir| {
+            let p = unique_name(&d.join(std::ffi::OsStr::from_bytes(n)), is_dir);
+            p.file_name().unwrap().as_bytes().to_vec()
+        };
+        assert_eq!(name(b"a.txt", false), b"a (1).txt");
+        fs::write(d.join("a (1).txt"), "").unwrap();
+        assert_eq!(name(b"a.txt", false), b"a (2).txt");
+        assert_eq!(name(b".hidden", false), b".hidden (1)");
+        assert_eq!(name(b"my.app v1.2", true), b"my.app v1.2 (1)");
+        assert_eq!(name(b"b\xff.txt", false), b"b\xff (1).txt", "exact bytes");
+        // a folder that exists is suggested like that too
+        fs::create_dir_all(d.join("v1.2")).unwrap();
+        fs::create_dir_all(d.join("to/v1.2")).unwrap();
+        let p = Progress::new(Policy::Ask);
+        *p.dir_policy.lock().unwrap() = DirPolicy::Rename;
+        run(OpKind::Copy, &[d.join("v1.2")], Some(&d.join("to")), &p);
+        assert!(d.join("to/v1.2 (1)").is_dir());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_copied_symlink_keeps_its_time() {
+        let d = tmp("linktime");
+        setup(&d);
+        let link = d.join("src/link");
+        std::os::unix::fs::symlink("a.txt", &link).unwrap();
+        let times = [(1_000_000_000, 5000), (-3, 250_000_000), (-3, 0)];
+        let time = |(secs, nanos): (i64, u32)| {
+            std::time::UNIX_EPOCH - Duration::from_secs(10)
+                + Duration::new((secs + 10) as u64, nanos)
+        };
+        for t in times {
+            fsx::set_link_time(&link, time(t)).unwrap();
+            let md = fs::symlink_metadata(&link).unwrap();
+            assert_eq!((md.mtime(), md.mtime_nsec()), (t.0, t.1.into()));
+        }
+        fsx::set_link_time(&link, time(times[0])).unwrap();
+        let p = spawn(
+            OpKind::Copy,
+            vec![d.join("src")],
+            Some(d.join("dst")),
+            Policy::Ask,
+        );
+        wait(&p);
+        let md = fs::symlink_metadata(d.join("dst/src/link")).unwrap();
+        assert!(md.is_symlink());
+        assert_eq!((md.mtime(), md.mtime_nsec()), (1_000_000_000, 5000));
+        let target = fs::metadata(d.join("src/a.txt")).unwrap();
+        assert_ne!(target.mtime(), 1_000_000_000, "the target is left alone");
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1369,6 +2102,52 @@ mod tests {
             old
         );
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Too little space is a question: "no" copies nothing, "yes" goes on.
+    #[test]
+    fn asks_when_space_looks_short() {
+        let d = tmp("askspace");
+        fs::create_dir(d.join("dst")).unwrap();
+        let (free, _) = crate::entry::disk_space(&d).unwrap();
+        // sparse: takes no space itself
+        let big = fs::File::create(d.join("big")).unwrap();
+        big.set_len(free + (1 << 40)).unwrap();
+        for go_on in [false, true] {
+            let p = spawn(
+                OpKind::Copy,
+                vec![d.join("big")],
+                Some(d.join("dst")),
+                Policy::Ask,
+            );
+            while !p.waiting_for_user() {
+                assert!(!p.finished.load(Relaxed), "{:?}", p.errors.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(p.no_space.lock().unwrap().unwrap().needed > free);
+            assert_eq!(fs::read_dir(d.join("dst")).unwrap().count(), 0);
+            if go_on {
+                p.continue_anyway();
+                while p.bytes_done.load(Relaxed) == 0 {
+                    assert!(!p.finished.load(Relaxed), "{:?}", p.errors.lock().unwrap());
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            p.cancel.store(true, Relaxed);
+            wait(&p);
+            assert!(!p.waiting_for_user());
+            assert_eq!(*p.errors.lock().unwrap(), [""; 0]);
+            assert_eq!(fs::read_dir(d.join("dst")).unwrap().count(), 0);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// /proc reports a size of 0, like some FUSE filesystems: that is "unknown", not "full".
+    #[test]
+    fn a_filesystem_without_a_size_is_not_full() {
+        let proc = Path::new("/proc");
+        assert_eq!(crate::entry::disk_space(proc), None);
+        assert!(check_space(OpKind::Copy, &["/etc".into()], &[10], proc).is_ok());
     }
 
     #[test]
@@ -2019,7 +2798,9 @@ mod tests {
         // the metadata as seen before the copy started: the file was bigger then
         let before = fs::metadata(d.join("big")).unwrap();
         let p = Progress::new(Policy::Skip);
-        let e = copy_file(&d.join("small"), &d.join("out"), &before, &p, false, false).unwrap_err();
+        let (mut part, w) = Part::create(d.join("out"), &before).unwrap();
+        let r = fs::File::open(d.join("small")).unwrap();
+        let e = copy_data(&r, &w, &mut part, &before, &p).unwrap_err();
         assert!(e.to_string().contains("shorter"), "{e}");
         let _ = fs::remove_dir_all(&d);
     }
@@ -2136,6 +2917,470 @@ mod tests {
         let p = Progress::new(Policy::Ask);
         delete_tree(&d.join("src"), &mounts, &p);
         assert!(d.join("src/sub/b.txt").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Waits for the question about a failure.
+    pub(crate) fn failure(p: &Progress) -> Failure {
+        loop {
+            if let Some(f) = p.failure.lock().unwrap().clone() {
+                return f;
+            }
+            assert!(!p.finished.load(Relaxed), "{:?}", p.errors.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn answer_failure(p: &Progress, a: OnFailure) {
+        p.answer_failure(a);
+        // until it is taken, or the next question would look like this one
+        while !p.finished.load(Relaxed) && p.failure_answer.lock().unwrap().is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    fn chmod(p: &Path, mode: u32) {
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_failed_file_can_be_tried_again() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let d = tmp("retry");
+            fs::create_dir_all(d.join("src")).unwrap();
+            fs::create_dir_all(d.join("dst/src")).unwrap();
+            for n in ["a", "b", "c", "d"] {
+                fs::write(d.join("src").join(n), "12345").unwrap();
+                // (asked about first: the answer must last until the retry)
+                fs::write(d.join("dst/src").join(n), "old").unwrap();
+            }
+            let locked = |mode| {
+                if kind == OpKind::Move {
+                    chmod(&d.join("dst/src"), if mode == 0 { 0o555 } else { 0o755 });
+                } else {
+                    for n in ["a", "b", "c", "d"] {
+                        chmod(&d.join("src").join(n), mode);
+                    }
+                }
+            };
+            locked(0);
+            let p = Arc::new(Progress::interactive());
+            *p.policy.lock().unwrap() = Policy::Overwrite;
+            *p.dir_policy.lock().unwrap() = DirPolicy::Merge;
+            spawn_with(p.clone(), kind, vec![d.join("src")], Some(d.join("dst")));
+            let first = failure(&p);
+            assert!(first.error.contains("denied"), "{first:?}");
+            answer_failure(&p, OnFailure::Retry);
+            assert_eq!(failure(&p).path, first.path, "still locked: asked again");
+            answer_failure(&p, OnFailure::Skip);
+            let second = failure(&p);
+            assert_ne!(second.path, first.path);
+            locked(0o644);
+            answer_failure(&p, OnFailure::Retry);
+            wait(&p);
+            let errors = p.errors.lock().unwrap().clone();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].starts_with(&first.path.display().to_string()));
+            let there = |n: &Path| fs::read_to_string(d.join("dst/src").join(n)).unwrap();
+            for n in ["a", "b", "c", "d"].map(Path::new) {
+                let skipped = first.path.file_name() == Some(n.as_os_str());
+                assert_eq!(there(n), if skipped { "old" } else { "12345" }, "{n:?}");
+                let gone = kind == OpKind::Move && !skipped;
+                assert_eq!(d.join("src").join(n).exists(), !gone);
+            }
+            assert_eq!(
+                fs::read_dir(d.join("dst/src")).unwrap().count(),
+                4,
+                "no part files"
+            );
+            assert_eq!(p.bytes_done.load(Relaxed), 20);
+            let written = if kind == OpKind::Copy { 15 } else { 0 }; // the move only renames
+            assert_eq!(p.bytes_written(), written, "{kind:?}");
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    thread_local! {
+        /// (fail once when this much is copied, where the copies started)
+        static BREAK: std::cell::RefCell<(Option<u64>, Vec<u64>)> = const { std::cell::RefCell::new((None, vec![])) };
+    }
+
+    thread_local! {
+        /// fail once after this many names
+        static BREAK_LISTING: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn break_listing(read: usize) -> io::Result<()> {
+        if BREAK_LISTING.get().is_some_and(|n| read >= n) {
+            BREAK_LISTING.set(None);
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        Ok(())
+    }
+
+    /// Runs `what` on this thread; the first folder it lists fails after `names` names, and the question is answered
+    /// with `answer`. Returns the errors.
+    pub(crate) fn with_broken_listing(
+        names: usize,
+        answer: OnFailure,
+        what: impl FnOnce(&Progress),
+    ) -> Vec<String> {
+        let p = Progress::interactive();
+        BREAK_LISTING.set(Some(names));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                failure(&p);
+                p.answer_failure(answer);
+            });
+            what(&p);
+        });
+        let errors = p.errors.lock().unwrap().clone();
+        errors
+    }
+
+    #[test]
+    fn a_folder_that_stops_being_readable_can_be_tried_again() {
+        for (remove_src, answer) in [
+            (false, OnFailure::Retry),
+            (true, OnFailure::Retry),
+            (false, OnFailure::Skip),
+            (true, OnFailure::Skip),
+        ] {
+            let d = tmp("listing");
+            let (src, dst) = (d.join("src"), d.join("dst"));
+            fs::create_dir(&src).unwrap();
+            for n in ["a", "b", "c", "d"] {
+                fs::write(src.join(n), n).unwrap();
+            }
+            let errors = with_broken_listing(2, answer, |p| {
+                copy_tree(&src, &dst, remove_src, p, &mut Walk::default())
+            });
+            let count = |d: &Path| fs::read_dir(d).map_or(0, |rd| rd.count());
+            if answer == OnFailure::Retry {
+                assert_eq!(errors, [""; 0]);
+                assert_eq!(count(&dst), 4);
+                assert_eq!(src.exists(), !remove_src);
+            } else {
+                assert!(
+                    errors.len() == 1 && errors[0].contains("some items"),
+                    "{errors:?}"
+                );
+                assert_eq!(count(&dst), 2, "what could be read");
+                assert_eq!(count(&src), if remove_src { 2 } else { 4 });
+            }
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    /// Lets a copy on this thread fail like a broken drive.
+    pub(super) fn break_copy(copied: u64) -> io::Result<()> {
+        BREAK.with_borrow_mut(|(at, seen)| {
+            seen.push(copied);
+            if at.is_some_and(|n| copied >= n) {
+                *at = None;
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            Ok(())
+        })
+    }
+
+    /// Copies a 20 MB file that fails at `fail_at`; `during` runs before the answer. Returns whether the next try went
+    /// on where it stopped.
+    fn broken_copy(
+        d: &Path,
+        fail_at: u64,
+        answer: OnFailure,
+        during: impl FnOnce(&Path) + Send,
+    ) -> (bool, Arc<Progress>) {
+        let (src, dst) = (d.join("big"), d.join("dst/big"));
+        let data: Vec<u8> = (0..20u32 << 20).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &data).unwrap();
+        let _ = fs::remove_dir_all(d.join("dst"));
+        fs::create_dir(d.join("dst")).unwrap();
+        fs::write(&dst, "old").unwrap();
+        let p = Arc::new(Progress::interactive());
+        *p.policy.lock().unwrap() = Policy::Overwrite;
+        BREAK.set((Some(fail_at), vec![]));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                failure(&p);
+                let part = fs::read_dir(d.join("dst"))
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|f| *f != dst);
+                assert_eq!(fs::read_to_string(&dst).unwrap(), "old");
+                during(&part.unwrap());
+                p.answer_failure(answer);
+            });
+            copy_entry(&src, &dst, &fs::symlink_metadata(&src).unwrap(), false, &p);
+        });
+        let starts = BREAK.with_borrow(|(_, seen)| seen.iter().filter(|n| **n == 0).count());
+        let names = fs::read_dir(d.join("dst")).unwrap().count();
+        assert_eq!(names, 1, "no part file");
+        if answer == OnFailure::Retry {
+            assert!(fs::read(&dst).unwrap() == fs::read(&src).unwrap());
+            assert_eq!(p.bytes_written(), 20 << 20);
+            let time = |f: &Path| fs::metadata(f).unwrap().modified().unwrap();
+            assert_eq!(time(&dst), time(&src));
+        }
+        assert_eq!(p.bytes_done.load(Relaxed), 20 << 20);
+        (starts == 1, p)
+    }
+
+    #[test]
+    fn a_big_copy_goes_on_where_it_failed() {
+        let d = tmp("goon");
+        let retry = OnFailure::Retry;
+        assert!(broken_copy(&d, 12 << 20, retry, |_| {}).0);
+        // more was written than counted, even more than the whole file
+        let more = |part: &Path| {
+            let mut f = fs::File::options().append(true).open(part).unwrap();
+            io::Write::write_all(&mut f, &[1; 9 << 20]).unwrap();
+        };
+        assert!(broken_copy(&d, 12 << 20, retry, more).0);
+        assert!(
+            !broken_copy(&d, 4 << 20, retry, |_| {}).0,
+            "too small to keep"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_big_copy_starts_again_when_it_cannot_go_on() {
+        let d = tmp("goon_not");
+        let retry = OnFailure::Retry;
+        let src = d.join("big");
+        // the source is another file now, of the same size
+        // (only at its start, where comparing the end does not show it)
+        let changed = |_: &Path| {
+            let mut f = fs::File::options().write(true).open(&src).unwrap();
+            io::Write::write_all(&mut f, b"another").unwrap();
+        };
+        assert!(!broken_copy(&d, 12 << 20, retry, changed).0);
+        let cut = |part: &Path| {
+            let f = fs::File::options().write(true).open(part).unwrap();
+            f.set_len(10 << 20).unwrap();
+        };
+        assert!(!broken_copy(&d, 12 << 20, retry, cut).0);
+        let spoilt = |part: &Path| {
+            cut(part);
+            let f = fs::File::options().write(true).open(part).unwrap();
+            f.set_len(12 << 20).unwrap(); // zeros at the end
+        };
+        assert!(!broken_copy(&d, 12 << 20, retry, spoilt).0);
+        assert!(!broken_copy(&d, 12 << 20, retry, |part| fs::remove_file(part).unwrap()).0);
+        // given up: the old file stays
+        let (_, p) = broken_copy(&d, 12 << 20, OnFailure::Skip, |_| {});
+        assert_eq!(fs::read_to_string(d.join("dst/big")).unwrap(), "old");
+        assert_eq!(p.bytes_written(), 0);
+        assert_eq!(p.errors.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn skip_all_and_cancel_end_the_questions() {
+        let d = tmp("skipall");
+        fs::create_dir_all(d.join("src")).unwrap();
+        for n in ["a", "b", "c"] {
+            fs::write(d.join("src").join(n), "x").unwrap();
+            chmod(&d.join("src").join(n), 0);
+        }
+        for (cancel, errors) in [(false, 3), (true, 0)] {
+            let p = Arc::new(Progress::interactive());
+            let dst = d.join(format!("dst{cancel}"));
+            spawn_with(p.clone(), OpKind::Copy, vec![d.join("src")], Some(dst));
+            failure(&p);
+            if cancel {
+                p.cancel.store(true, Relaxed);
+            } else {
+                p.answer_failure(OnFailure::SkipAll);
+            }
+            wait(&p);
+            assert!(!p.waiting_for_user());
+            assert_eq!(p.errors.lock().unwrap().len(), errors);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_asks_when_trying_again_can_help() {
+        let e = io::Error::from_raw_os_error;
+        for n in [
+            libc::EIO,
+            libc::ENOSPC,
+            libc::EACCES,
+            libc::ENOENT,
+            libc::ENODEV,
+        ] {
+            assert!(worth_retrying(&e(n)), "{}", e(n));
+        }
+        for n in [libc::EINVAL, libc::EPERM, libc::ENAMETOOLONG] {
+            assert!(!worth_retrying(&e(n)), "{}", e(n));
+        }
+        assert!(!worth_retrying(&io::Error::other("damaged")));
+        let d = tmp("deleted");
+        assert!(deleted(&d.join("file")));
+        assert!(!deleted(&d.join("drive/file")), "the drive may come back");
+        assert!(!deleted(&d));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The question comes before anything is copied; then the good names are copied, the bad ones reported.
+    #[test]
+    fn names_fat_cannot_store_are_asked_about_first() {
+        let d = tmp("dos");
+        let src = d.join("src");
+        fs::create_dir_all(src.join("what?/in")).unwrap();
+        for n in ["ok", "a:b", "what?/in/x"] {
+            fs::write(src.join(n), "x").unwrap();
+        }
+        let dst = d.join(fsx::PRETEND_FAT);
+        fs::create_dir(&dst).unwrap();
+        for go_on in [false, true] {
+            let p = Arc::new(Progress::interactive());
+            spawn_with(
+                p.clone(),
+                OpKind::Copy,
+                vec![src.clone()],
+                Some(dst.clone()),
+            );
+            let mut names = loop {
+                if let Some(n) = p.bad_names.lock().unwrap().clone() {
+                    break n.to_vec();
+                }
+                assert!(!p.finished.load(Relaxed), "{:?}", p.errors.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            names.sort();
+            assert_eq!(names, [src.join("a:b"), src.join("what?")]);
+            assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+            if go_on {
+                p.continue_anyway();
+            } else {
+                p.cancel.store(true, Relaxed);
+            }
+            wait(&p);
+            let errors = p.errors.lock().unwrap().clone();
+            assert_eq!(errors.len(), if go_on { 2 } else { 0 }, "{errors:?}");
+            assert!(errors.iter().all(|e| e.contains("FAT")), "{errors:?}");
+            assert_eq!(dst.join("src/ok").exists(), go_on);
+        }
+        assert_eq!(fs::read_dir(dst.join("src")).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn overwrites_by_size() {
+        let d = tmp("bysize");
+        fs::create_dir_all(d.join("src")).unwrap();
+        for (n, s) in [("big", "12345"), ("same", "123"), ("small", "1")] {
+            fs::write(d.join("src").join(n), s).unwrap();
+        }
+        std::os::unix::fs::symlink("a-long-target", d.join("src/link")).unwrap();
+        let replaced = |policy: Option<Policy>, answer: Decision| {
+            let dst = d.join("dst");
+            let _ = fs::remove_dir_all(&dst);
+            fs::create_dir(&dst).unwrap();
+            let names = ["big", "link", "same", "small"];
+            for n in names {
+                fs::write(dst.join(n), "old").unwrap();
+            }
+            let from = names.map(|n| d.join("src").join(n)).to_vec();
+            let p = spawn(
+                OpKind::Copy,
+                from,
+                Some(dst.clone()),
+                policy.unwrap_or(Policy::Ask),
+            );
+            if policy.is_none() {
+                while p.conflict.lock().unwrap().is_none() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                p.resolve(answer, true); // for all files
+            }
+            wait(&p);
+            assert_eq!(*p.errors.lock().unwrap(), [""; 0]);
+            assert_eq!(p.skipped.load(Relaxed), 3);
+            let changed = |n: &&str| {
+                let is_link = dst.join(n).is_symlink();
+                is_link || fs::read_to_string(dst.join(n)).unwrap() != "old"
+            };
+            // (contents of the same size differ too: "123")
+            names.into_iter().filter(changed).collect::<Vec<_>>()
+        };
+        for policy in [Some(Policy::Larger), None] {
+            assert_eq!(replaced(policy, Decision::Larger), ["big"]);
+        }
+        for policy in [Some(Policy::Smaller), None] {
+            assert_eq!(replaced(policy, Decision::Smaller), ["small"]);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// When the trash does not work, the user decides; only a "yes" deletes, and only what the question was about.
+    /// In a child process, like the next test.
+    #[test]
+    fn asks_to_delete_what_the_trash_refuses() {
+        if let Some(dir) = std::env::var_os("WINCOM_NO_TRASH_TEST_DIR") {
+            let d = PathBuf::from(dir);
+            let from = ["src/a.txt", "src/sub", "src/gone", "src/new"].map(|n| d.join(n));
+            let start = |policy| spawn(OpKind::Trash, from.to_vec(), None, policy);
+            let ask = |p: &Progress| loop {
+                if let Some(items) = p.trash_failed.lock().unwrap().clone() {
+                    assert_eq!(items.len(), 3, "not the missing one");
+                    return;
+                }
+                assert!(!p.finished.load(Relaxed), "{:?}", p.errors.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            let kept = |p: &Progress| {
+                wait(p);
+                assert!(!p.waiting_for_user());
+                assert_eq!(p.errors.lock().unwrap().len(), 4);
+                assert!(from.iter().all(|f| f.exists() || f.ends_with("gone")));
+            };
+            kept(&start(Policy::Skip)); // nobody to ask
+            let p = start(Policy::Ask);
+            ask(&p);
+            p.answer_trash(false);
+            kept(&p);
+            let p = start(Policy::Ask);
+            ask(&p);
+            p.cancel.store(true, Relaxed);
+            kept(&p);
+            let p = start(Policy::Ask);
+            ask(&p);
+            // (the old file stays, so that its inode is not used again)
+            fs::rename(&from[3], d.join("src/old")).unwrap();
+            fs::write(&from[3], "another file").unwrap();
+            p.answer_trash(true);
+            wait(&p);
+            assert!(!from[0].exists() && !from[1].exists());
+            assert!(from[3].exists() && d.join("src/old").exists());
+            assert_eq!(p.errors.lock().unwrap().len(), 2);
+            return;
+        }
+        let d = tmp("no_trash");
+        fs::create_dir_all(d.join("src/sub/deep")).unwrap();
+        for n in ["src/a.txt", "src/sub/deep/b", "src/new", "file"] {
+            fs::write(d.join(n), "x").unwrap();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ops::tests::asks_to_delete_what_the_trash_refuses",
+                "--nocapture",
+            ])
+            .env("WINCOM_NO_TRASH_TEST_DIR", &d)
+            .env("XDG_DATA_HOME", d.join("file/data")) // cannot be created
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let _ = fs::remove_dir_all(&d);
     }
 

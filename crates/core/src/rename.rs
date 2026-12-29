@@ -1,13 +1,14 @@
 //! Multi-rename: name templates, search & replace, case changes, counters, collision checks and safe application.
 use crate::fsx;
 use chrono::{DateTime, Datelike, Local, Timelike};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::time::SystemTime;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum CaseMode {
     Keep,
     Lower,
@@ -25,14 +26,17 @@ impl CaseMode {
     ];
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Opts {
-    /// Template for the name part. Tags: [N] name, [N2-5] chars 2..5, [N3,2] 2 chars from 3, [E] extension,
-    /// [C] counter, [Y] [M] [D] [h] [m] [s] modification date/time.
+    /// Template for the name part. Tags: [N] name, [N2-5] chars 2..5, [N3,2] 2 chars from 3, [N-5-] the last 5,
+    /// [N-5,2] 2 chars from the 5th last, [N2--3] char 2 to the 3rd last; [E] extension, with the same ranges; [C] counter, [Y] [M] [D] [h] [m] [s] modification date/time.
     pub name_mask: String,
     pub ext_mask: String,
     pub find: String,
     pub replace: String,
+    /// `find` is a regular expression; `$1` in `replace` is its first group
+    pub regex: bool,
     pub find_case_sensitive: bool,
     pub case: CaseMode,
     pub counter_start: u64,
@@ -46,6 +50,7 @@ impl Default for Opts {
             ext_mask: "[E]".into(),
             find: String::new(),
             replace: String::new(),
+            regex: false,
             find_case_sensitive: false,
             case: CaseMode::Keep,
             counter_start: 1,
@@ -56,14 +61,68 @@ impl Default for Opts {
 }
 
 pub struct Item {
-    pub name: String,
-    pub is_dir: bool,
-    pub mtime: Option<SystemTime>,
+    /// see [`to_text`]
+    name: String,
+    /// the name on disk is valid UTF-8, so `name` is exactly that
+    utf8: bool,
+    is_dir: bool,
+    mtime: Option<SystemTime>,
+}
+
+impl Item {
+    /// `name` is the name on disk.
+    pub fn new(name: &OsStr, is_dir: bool, mtime: Option<SystemTime>) -> Item {
+        Item {
+            name: to_text(name),
+            utf8: name.to_str().is_some(),
+            is_dir,
+            mtime,
+        }
+    }
+
+    /// The name on disk for this new name.
+    fn disk_name(&self, text: &str) -> OsString {
+        if self.utf8 {
+            text.into()
+        } else {
+            to_name(text)
+        }
+    }
+}
+
+/// Characters nobody uses (a private area of Unicode), which stand for bytes that are not valid UTF-8.
+const BYTES: u32 = 0x10F000;
+
+/// The name as text. Bytes that are not valid UTF-8 are kept as characters of their own, so that they can be cut,
+/// moved and put back by [`to_name`].
+fn to_text(name: &OsStr) -> String {
+    let mut s = String::new();
+    for c in name.as_bytes().utf8_chunks() {
+        s += c.valid();
+        s.extend(
+            c.invalid()
+                .iter()
+                .filter_map(|&b| char::from_u32(BYTES + u32::from(b))),
+        );
+    }
+    s
+}
+
+fn to_name(text: &str) -> OsString {
+    let mut v = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match (c as u32).checked_sub(BYTES).map(u8::try_from) {
+            Some(Ok(b)) if b >= 0x80 => v.push(b),
+            _ => v.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    OsString::from_vec(v)
 }
 
 fn split_name(item: &Item) -> (String, String) {
     match item.name.rfind('.') {
-        Some(i) if i > 0 && !item.is_dir => {
+        // (a dot at the very end belongs to the name)
+        Some(i) if i > 0 && i + 1 < item.name.len() && !item.is_dir => {
             (item.name[..i].to_string(), item.name[i + 1..].to_string())
         }
         _ => (item.name.clone(), String::new()),
@@ -111,7 +170,13 @@ fn tag_value(
     let num2 = |v: u32| format!("{v:02}");
     match tag {
         "E" => return Some(ext.to_string()),
-        "C" => return Some(format!("{:0w$}", counter, w = o.counter_digits.max(1))),
+        "C" => {
+            return Some(format!(
+                "{:0w$}",
+                counter,
+                w = o.counter_digits.clamp(1, 20)
+            ))
+        }
         "Y" => return Some(dt.map(|d| format!("{:04}", d.year())).unwrap_or_default()),
         "M" => return Some(dt.map(|d| num2(d.month())).unwrap_or_default()),
         "D" => return Some(dt.map(|d| num2(d.day())).unwrap_or_default()),
@@ -121,29 +186,83 @@ fn tag_value(
         "N" => return Some(stem.iter().collect()),
         _ => {}
     }
-    let r = tag.strip_prefix('N')?;
-    let n = stem.len();
-    let (from, count): (usize, usize) = if let Some((a, b)) = r.split_once(',') {
-        (a.parse::<usize>().ok()?.max(1) - 1, b.parse().ok()?)
-    } else if let Some((a, b)) = r.split_once('-') {
-        let from = if a.is_empty() {
-            1
-        } else {
-            a.parse::<usize>().ok()?
-        }
-        .max(1)
-            - 1;
-        let to = if b.is_empty() {
-            n
-        } else {
-            b.parse::<usize>().ok()?
-        };
-        (from, to.saturating_sub(from))
-    } else {
-        let k = r.parse::<usize>().ok()?.max(1);
-        (k - 1, 1)
+    if let Some(r) = tag.strip_prefix('E') {
+        return cut(&ext.chars().collect::<Vec<_>>(), r);
+    }
+    cut(stem, tag.strip_prefix('N')?)
+}
+
+/// The characters of `s` that a range picks: `3` the third, `2-5`, `2-`, `-5` (the first five), `3,2` two from the third.
+/// Counted from the end: `-5-` the last five, `-5-3` or `-5--3`, `2--3`, `-5,2`. `None` if it is not a range.
+fn cut(s: &[char], range: &str) -> Option<String> {
+    let n = i64::try_from(s.len()).ok()?;
+    let num = |t: &str| {
+        let digits = !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+        digits
+            .then(|| t.parse::<u32>().ok())
+            .flatten()
+            .map(i64::from)
     };
-    Some(stem.iter().skip(from).take(count).collect())
+    let back = |k: i64| n - k.max(1); // index of the k-th last
+                                      // (from, to): indexes, `to` is not included
+    let (from, to) = if let Some((a, count)) = range.split_once(',') {
+        let from = match a.strip_prefix('-') {
+            Some(a) => back(num(a)?),
+            None => num(a)?.max(1) - 1,
+        };
+        (from, from + num(count)?)
+    } else if let Some(r) = range.strip_prefix('-') {
+        match r.split_once('-') {
+            None => (0, num(r)?),
+            Some((a, "")) => (back(num(a)?), n),
+            Some((a, b)) => (
+                back(num(a)?),
+                back(num(b.strip_prefix('-').unwrap_or(b))?) + 1,
+            ),
+        }
+    } else {
+        match range.split_once('-') {
+            None => {
+                let k = num(range)?.max(1);
+                (k - 1, k)
+            }
+            Some((a, "")) => (num(a)?.max(1) - 1, n),
+            Some((a, b)) => {
+                let to = match b.strip_prefix('-') {
+                    Some(b) => back(num(b)?) + 1,
+                    None => num(b)?,
+                };
+                (num(a)?.max(1) - 1, to)
+            }
+        }
+    };
+    let (from, to) = (from.clamp(0, n), to.clamp(0, n));
+    Some(s[from as usize..to.max(from) as usize].iter().collect())
+}
+
+/// `$1` and `\1` (a group), `$0` (everything found) and `${name}` in the form the regex library wants: it would take
+/// `$1_` for a group called "1_". Any other `$` is just that.
+fn groups(replace: &str) -> String {
+    let mut out = String::new();
+    let mut rest = replace;
+    while let Some(i) = rest.find(['$', '\\']) {
+        out += &rest[..i];
+        let sign = &rest[i..i + 1];
+        rest = &rest[i + 1..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            out += &format!("${{{}}}", &rest[..digits]);
+            rest = &rest[digits..];
+        } else if sign == "$" && rest.starts_with('{') && rest.contains('}') {
+            out.push('$');
+        } else if rest.starts_with(sign) {
+            out += if sign == "$" { "$$" } else { sign }; // written twice: the character itself
+            rest = &rest[1..];
+        } else {
+            out += if sign == "$" { "$$" } else { sign };
+        }
+    }
+    out + rest
 }
 
 fn replace_str(s: &str, find: &str, rep: &str, case_sensitive: bool) -> String {
@@ -200,42 +319,118 @@ fn apply_case(s: &str, c: CaseMode) -> String {
     }
 }
 
-/// New name for `item` (the `index`-th in the list).
-pub fn new_name(item: &Item, index: usize, o: &Opts) -> String {
-    let (stem, ext) = split_name(item);
-    let counter = o.counter_start + o.counter_step * index as u64;
-    let n = expand(&o.name_mask, &stem, &ext, counter, o, item.mtime);
-    let e = if item.is_dir {
-        String::new()
-    } else {
-        expand(&o.ext_mask, &stem, &ext, counter, o, item.mtime)
-    };
-    let full = if e.is_empty() { n } else { format!("{n}.{e}") };
-    apply_case(
-        &replace_str(&full, &o.find, &o.replace, o.find_case_sensitive),
-        o.case,
-    )
+/// Makes new names with one set of options.
+pub struct Namer<'a> {
+    o: &'a Opts,
+    /// with the text to put in
+    regex: Option<(regex::Regex, String)>,
+}
+
+impl Namer<'_> {
+    /// Fails if the regular expression is wrong.
+    pub fn new(o: &Opts) -> Result<Namer<'_>, String> {
+        let regex = if o.regex && !o.find.is_empty() {
+            let re = regex::RegexBuilder::new(&o.find)
+                .case_insensitive(!o.find_case_sensitive)
+                .build()
+                .map_err(|e| {
+                    // a drawing of the place comes first
+                    let e = e.to_string();
+                    let last = e.lines().last().unwrap_or_default();
+                    format!(
+                        "Regular expression: {}",
+                        last.strip_prefix("error: ").unwrap_or(last)
+                    )
+                })?;
+            Some((re, groups(&o.replace)))
+        } else {
+            None
+        };
+        Ok(Namer { o, regex })
+    }
+
+    /// New name for `item` (the `index`-th in the list).
+    pub fn name(&self, item: &Item, index: usize) -> OsString {
+        let o = self.o;
+        let (stem, ext) = split_name(item);
+        let counter = o
+            .counter_start
+            .saturating_add(o.counter_step.saturating_mul(index as u64));
+        let n = expand(&o.name_mask, &stem, &ext, counter, o, item.mtime);
+        let e = if item.is_dir {
+            String::new()
+        } else {
+            expand(&o.ext_mask, &stem, &ext, counter, o, item.mtime)
+        };
+        let full = if e.is_empty() { n } else { format!("{n}.{e}") };
+        let replaced = match &self.regex {
+            Some((re, with)) => re.replace_all(&full, with).into_owned(),
+            None => replace_str(&full, &o.find, &o.replace, o.find_case_sensitive),
+        };
+        item.disk_name(&apply_case(&replaced, o.case))
+    }
+}
+
+/// A list of names, one in a line, to change in a text editor. Fails for names that do not fit in a line.
+pub fn write_list(names: &[OsString]) -> Result<String, String> {
+    let mut s = String::new();
+    for n in names {
+        let text = to_text(n);
+        if text.contains(['\n', '\r']) {
+            return Err(format!("{:?} has a line break in its name", n));
+        }
+        s += &text;
+        s.push('\n');
+    }
+    Ok(s)
+}
+
+/// The names in the changed `list`, for `items` in the same order.
+pub fn read_list(list: &str, items: &[Item]) -> Result<Vec<OsString>, String> {
+    let list = list.strip_prefix('\u{FEFF}').unwrap_or(list);
+    let lines: Vec<&str> = list.lines().collect();
+    if lines.len() != items.len() {
+        return Err(format!(
+            "the list has {} lines for {} files: each file needs its own line",
+            lines.len(),
+            items.len()
+        ));
+    }
+    let names = items.iter().zip(lines).map(|(i, l)| i.disk_name(l));
+    Ok(names.collect())
+}
+
+/// [`fsx::invalid_name`] for any name.
+fn invalid(name: &OsStr) -> Option<&'static str> {
+    match name.to_str() {
+        Some(n) => fsx::invalid_name(n),
+        // one character for one byte, for the length
+        None => fsx::invalid_name(&name.to_string_lossy().replace('\u{FFFD}', "?")),
+    }
 }
 
 /// Per-item problem with the proposed names (invalid, duplicate, or colliding with an existing file).
 /// `olds` are the current names exactly as on disk.
-pub fn check(dir: &Path, olds: &[OsString], news: &[String]) -> Vec<Option<String>> {
+pub fn check(dir: &Path, olds: &[OsString], news: &[OsString]) -> Vec<Option<String>> {
     // on FAT / exFAT / casefolded folders "a.txt" and "A.txt" are one file: compare names the way the disk does
     let ci = olds
         .iter()
         .filter_map(|o| o.to_str())
         .find_map(|o| fsx::case_insensitive_with(dir, o))
         .unwrap_or(false);
-    let key = |s: &str| if ci { s.to_lowercase() } else { s.to_string() };
-    let old_keys: HashSet<String> = olds.iter().map(|o| key(&o.to_string_lossy())).collect();
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let key = |s: &OsStr| match s.to_str() {
+        Some(s) if ci => OsString::from(s.to_lowercase()),
+        _ => s.to_os_string(),
+    };
+    let old_keys: HashSet<OsString> = olds.iter().map(|o| key(o)).collect();
+    let mut seen: HashMap<OsString, usize> = HashMap::new();
     for n in news {
         *seen.entry(key(n)).or_default() += 1;
     }
     olds.iter()
         .zip(news)
         .map(|(o, n)| {
-            if let Some(p) = fsx::invalid_name(n) {
+            if let Some(p) = invalid(n) {
                 return Some(p.to_string());
             }
             if seen[&key(n)] > 1 {
@@ -258,15 +453,19 @@ pub fn check(dir: &Path, olds: &[OsString], news: &[String]) -> Vec<Option<Strin
 /// Renames files in `dir` (`(current name on disk, new name)` pairs). Every changed item first gets a temporary
 /// name and then its new one, so swaps and chains (a→b, b→a) work, and no step ever replaces an existing file:
 /// whatever fails is put back under its old name. Returns error messages (empty on success).
-pub fn apply(dir: &Path, pairs: &[(OsString, String)]) -> Vec<String> {
+pub fn apply(dir: &Path, pairs: &[(OsString, OsString)]) -> Vec<String> {
     let mut errs = Vec::new();
     let mut parked = Vec::new();
     for (i, (o, n)) in pairs.iter().enumerate() {
         if o.as_bytes() == n.as_bytes() {
             continue;
         }
-        if let Some(p) = fsx::invalid_name(n) {
-            errs.push(format!("{} → {n}: {p}", o.to_string_lossy()));
+        if let Some(p) = invalid(n) {
+            errs.push(format!(
+                "{} → {}: {p}",
+                o.to_string_lossy(),
+                n.to_string_lossy()
+            ));
             continue; // never moved, so it keeps its name and nobody can take it
         }
         let from = dir.join(o);
@@ -288,7 +487,11 @@ pub fn apply(dir: &Path, pairs: &[(OsString, String)]) -> Vec<String> {
     }
     for (t, o, n) in parked {
         if let Err(e) = fsx::rename_noreplace(&t, &dir.join(n)) {
-            errs.push(format!("{} → {n}: {e}", o.to_string_lossy()));
+            errs.push(format!(
+                "{} → {}: {e}",
+                o.to_string_lossy(),
+                n.to_string_lossy()
+            ));
             if let Err(e2) = fsx::rename_noreplace(&t, &dir.join(o)) {
                 errs.push(format!(
                     "{}: could not restore the old name ({e2}); the file is now {}",
@@ -338,12 +541,11 @@ pub fn rename_one(from: &Path, to: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn new_name(item: &Item, index: usize, o: &Opts) -> OsString {
+        Namer::new(o).unwrap().name(item, index)
+    }
     fn it(n: &str) -> Item {
-        Item {
-            name: n.into(),
-            is_dir: false,
-            mtime: None,
-        }
+        Item::new(n.as_ref(), false, None)
     }
     #[test]
     fn templates() {
@@ -370,17 +572,140 @@ mod tests {
         assert_eq!(new_name(&it("my_old file.txt"), 0, &o), "My_New File.Txt");
         assert_eq!(
             new_name(
-                &Item {
-                    name: "dir.v2".into(),
-                    is_dir: true,
-                    mtime: None
-                },
+                &Item::new("dir.v2".as_ref(), true, None),
                 0,
                 &Opts::default()
             ),
             "dir.v2"
         );
     }
+    #[test]
+    fn ranges() {
+        let cut = |r: &str| cut(&"abcdefgh".chars().collect::<Vec<_>>(), r);
+        for (range, want) in [
+            ("3", "c"),
+            ("9", ""),
+            ("2-5", "bcde"),
+            ("0-2", "ab"),
+            ("5-2", ""),
+            ("2-", "bcdefgh"),
+            ("-3", "abc"),
+            ("3,2", "cd"),
+            ("7,9", "gh"),
+            ("-3-", "fgh"),
+            ("-99-", "abcdefgh"),
+            ("-5-3", "def"),
+            ("-5--3", "def"),
+            ("2--3", "bcdef"),
+            ("-5,2", "de"),
+            ("-9,3", "ab"),
+        ] {
+            assert_eq!(cut(range).as_deref(), Some(want), "{range}");
+        }
+        for bad in [
+            "",
+            "-",
+            "--",
+            "--3",
+            "a",
+            "2-x",
+            "2,",
+            ",2",
+            "+3",
+            "99999999999999999999",
+        ] {
+            assert_eq!(cut(bad), None, "{bad}");
+        }
+        let o = Opts {
+            name_mask: "[N-2-]-[E1-2]".into(),
+            ..Default::default()
+        };
+        assert_eq!(new_name(&it("żółw.jpeg"), 0, &o), "łw-jp.jpeg");
+        let o = Opts {
+            name_mask: "[note][N]".into(),
+            ..Default::default()
+        };
+        assert_eq!(new_name(&it("a.b"), 0, &o), "[note]a.b", "not a tag");
+    }
+
+    #[test]
+    fn regular_expressions() {
+        let new = |name: &str, find: &str, replace: &str| {
+            let o = Opts {
+                find: find.into(),
+                replace: replace.into(),
+                regex: true,
+                ..Default::default()
+            };
+            new_name(&it(name), 0, &o)
+        };
+        assert_eq!(new("a-b.txt", r"(\w)-(\w)", "$2_$1_"), "b_a_.txt");
+        assert_eq!(new("a-b.txt", r"(\w)-(\w)", r"\2x\1"), "bxa.txt");
+        assert_eq!(new("IMG_01.jpg", r"^img_0*", ""), "1.jpg");
+        assert_eq!(new("ŻÓŁW.txt", r"żół\w", "[$0]"), "[ŻÓŁW].txt");
+        assert_eq!(new("a.txt", "a", r"$ $$5 $x \\"), r"$ $5 $x \.txt");
+        assert_eq!(new("ab.txt", "(?<first>.)b", "${first}"), "a.txt");
+        assert_eq!(new("a.txt", "", "x"), "a.txt");
+        let bad = Opts {
+            find: "(a".into(),
+            regex: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            Namer::new(&bad).err().unwrap(),
+            "Regular expression: unclosed group"
+        );
+    }
+
+    #[test]
+    fn names_go_through_a_list() {
+        let raws = [
+            OsString::from("a b.txt"),
+            OsString::from_vec(b"caf\xe9".to_vec()),
+        ];
+        let items: Vec<Item> = raws.iter().map(|r| Item::new(r, false, None)).collect();
+        let list = write_list(&raws).unwrap();
+        assert_eq!(read_list(&list, &items).unwrap(), raws);
+        let changed = list.replace('\n', "!\r\n");
+        let want = [
+            OsString::from("a b.txt!"),
+            OsString::from_vec(b"caf\xe9!".to_vec()),
+        ];
+        assert_eq!(read_list(&changed, &items).unwrap(), want);
+        assert!(read_list("one\n", &items)
+            .unwrap_err()
+            .contains("1 lines for 2"));
+        assert!(write_list(&["a\nb".into()]).is_err());
+    }
+
+    #[test]
+    fn a_dot_at_the_end_stays() {
+        for n in ["foo.", "a..", ".hidden", "a.b", "x"] {
+            assert_eq!(new_name(&it(n), 0, &Opts::default()), n);
+        }
+    }
+
+    /// Regression: bytes that are not UTF-8 were replaced, even in names nobody wanted to change.
+    #[test]
+    fn bytes_that_are_not_utf8_stay() {
+        let raw = |b: &[u8]| OsString::from_vec(b.to_vec());
+        let new = |b: &[u8], o: &Opts| new_name(&Item::new(&raw(b), false, None), 0, o);
+        let same = Opts::default();
+        assert_eq!(new(b"caf\xe9.txt", &same), raw(b"caf\xe9.txt"));
+        let o = Opts {
+            name_mask: "[N3-4]_[N]".into(),
+            case: CaseMode::Upper,
+            ..Default::default()
+        };
+        assert_eq!(new(b"caf\xe9.txt", &o), raw(b"F\xe9_CAF\xe9.TXT"));
+        // two such names are not the same, and one byte counts as one
+        let d = std::env::temp_dir();
+        let long = [b'\xe9'; 200];
+        let olds = [raw(b"a"), raw(b"b"), raw(b"c")];
+        let news = [raw(b"\xe9"), raw(b"\xe8"), raw(&long)];
+        assert_eq!(check(&d, &olds, &news), [None, None, None]);
+    }
+
     #[test]
     fn check_and_apply_swap() {
         let d = std::env::temp_dir().join(format!("wincom_r_{}", std::process::id()));
@@ -434,11 +759,11 @@ mod tests {
         let long = "x".repeat(300);
         let olds: Vec<OsString> = vec!["a".into(), "b".into()];
         assert!(
-            check(&d, &olds, &["b".into(), long.clone()])[1].is_some(),
+            check(&d, &olds, &["b".into(), long.clone().into()])[1].is_some(),
             "too long is caught early"
         );
         // apply on its own (as if the check had been bypassed) must still lose nothing
-        let errs = apply(&d, &[("a".into(), "b".into()), ("b".into(), long)]);
+        let errs = apply(&d, &[("a".into(), "b".into()), ("b".into(), long.into())]);
         assert!(!errs.is_empty());
         let mut all: Vec<String> = std::fs::read_dir(&d)
             .unwrap()

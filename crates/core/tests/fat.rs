@@ -196,3 +196,21 @@ fn fat_refuses_files_over_4gib() {
         let _ = fs::remove_dir_all(&d);
     }
 }
+
+/// The list of characters is the drive's own: what is called bad is refused by it, the rest works.
+#[test]
+fn knows_which_names_cannot_be_stored() {
+    for (fs_name, d) in roots("dosnames") {
+        assert!(fsx::has_dos_names(&d), "{fs_name}");
+        for b in (1..=126u8).filter(|b| *b != b'/') {
+            let name = format!("a{}b", b as char);
+            let stored = fs::write(d.join(&name), "").is_ok();
+            assert_eq!(
+                stored,
+                !fsx::bad_dos_name(name.as_ref()),
+                "{fs_name}: {name:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+}

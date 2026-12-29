@@ -1,7 +1,8 @@
 [package]
 name = "wincom-core"
-version = "0.0.19"
+version = "0.0.20"
 edition = "2021"
+rust-version.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -12,6 +13,8 @@ dirs = "7"
 trash = "5"
 libc = "0.2"
 memchr = "2"
+# find and replace in multi-rename; with Unicode, so that "ż" matches "Ż"
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 md-5 = "0.11"
 sha1 = "0.11"

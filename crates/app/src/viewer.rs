@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use wincom_core::entry::format_size;
-use wincom_core::viewer::{Doc, Encoding, Scan};
+use wincom_core::viewer::{Change, Doc, Encoding, Pattern, Scan};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -34,9 +34,9 @@ enum GotoKind {
 enum Found {
     /// a search: the match, and whether it was found only after wrapping around
     Match {
-        hit: Option<u64>,
+        /// offset and length
+        hit: Option<(u64, u64)>,
         wrapped: bool,
-        len: u64,
         chars: usize,
     },
     /// "go to line": the line's offset, `None` past the last line
@@ -320,17 +320,17 @@ impl ViewerWin {
         }
     }
 
-    /// The bytes to search for, and whether case may be ignored (never for bytes typed as hex).
-    fn needle(&self) -> Option<(Vec<u8>, bool)> {
+    /// What to search for. Bytes typed as hex match exactly.
+    fn pattern(&self) -> Option<Pattern> {
         let d = self.doc.as_ref().ok()?;
-        let ci = !self.match_case;
         if self.mode == Mode::Hex {
-            return Some(match hex_bytes(&self.find_text) {
-                Some(b) => (b, false),
-                None => (self.find_text.as_bytes().to_vec(), ci),
+            let hex = hex_bytes(&self.find_text);
+            return Some(Pattern::Bytes {
+                ci: hex.is_none() && !self.match_case,
+                bytes: hex.unwrap_or_else(|| self.find_text.as_bytes().to_vec()),
             });
         }
-        d.encode_needle(&self.find_text).map(|b| (b, ci))
+        d.pattern(&self.find_text, self.match_case)
     }
 
     /// Runs `work` on a thread. Quick results are applied at once, slow ones by `poll_task`.
@@ -371,9 +371,8 @@ impl ViewerWin {
     fn finish(&mut self, f: Found) {
         match f {
             Found::Match {
-                hit: Some(p),
+                hit: Some((p, len)),
                 wrapped,
-                len,
                 chars,
             } => {
                 self.note = if wrapped {
@@ -409,7 +408,7 @@ impl ViewerWin {
         if self.find_text.is_empty() {
             return;
         }
-        let Some((needle, ci)) = self.needle() else {
+        let Some(pattern) = self.pattern() else {
             self.note = "Text cannot be represented in this encoding".into();
             return;
         };
@@ -425,27 +424,23 @@ impl ViewerWin {
             (None, true) => view_top,
             (None, false) => (self.last_end).max(view_top),
         };
-        let chars = if self.mode == Mode::Hex {
-            needle.len()
-        } else {
-            self.find_text.chars().count()
-        };
+        // (only the text view draws it)
+        let chars = self.find_text.chars().count();
         self.start_task(move |d, scan| {
-            let mut hit = d.find(&needle, from, forward, ci, scan);
+            let mut hit = d.find(&pattern, from, forward, scan);
             let mut wrapped = false;
             if hit.is_none() {
                 // wrap around
                 hit = if forward {
-                    d.find(&needle, 0, true, ci, scan)
+                    d.find(&pattern, 0, true, scan)
                 } else {
-                    d.find(&needle, d.size, false, ci, scan)
+                    d.find(&pattern, d.size, false, scan)
                 };
                 wrapped = hit.is_some();
             }
             Found::Match {
                 hit,
                 wrapped,
-                len: needle.len() as u64,
                 chars,
             }
         });
@@ -530,14 +525,14 @@ impl ViewerWin {
         }
         self.last_refresh = Instant::now();
         let Ok(d) = &mut self.doc else { return };
-        let old = d.size;
-        if d.refresh() {
-            if d.size < old {
-                self.top = d.bom;
-                self.hex_top = 0;
-                self.found = None;
-                self.sel = None;
-            } // truncated / rotated
+        let change = d.refresh();
+        if change == Change::Restarted {
+            self.top = d.bom;
+            self.hex_top = 0;
+            self.found = None;
+            self.sel = None;
+        }
+        if change != Change::None {
             self.end();
         }
     }
@@ -1231,13 +1226,17 @@ mod tests {
         let mut v = ViewerWin::open(1, p.clone());
         v.mode = Mode::Hex;
         v.find_text = "41".into(); // 'A'
+        let pattern = |b: &[u8], ci| {
+            let bytes = b.to_vec();
+            Some(Pattern::Bytes { bytes, ci })
+        };
         assert_eq!(
-            v.needle(),
-            Some((vec![0x41], false)),
+            v.pattern(),
+            pattern(&[0x41], false),
             "case is never ignored for hex bytes"
         );
         v.find_text = "xyz".into(); // not hex: searched as text
-        assert_eq!(v.needle(), Some((b"xyz".to_vec(), true)));
+        assert_eq!(v.pattern(), pattern(b"xyz", true));
         std::fs::remove_file(p).unwrap();
     }
 }

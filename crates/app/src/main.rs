@@ -69,6 +69,7 @@ struct App {
     checksum: Option<checksum::ChecksumWin>,
     search: Option<search::SearchWin>,
     rename: Option<multiren::RenameWin>,
+    rename_presets: multiren::Presets,
     pending_chmod: Option<Arc<std::sync::Mutex<Option<Vec<String>>>>>,
     last_mask: String,
     /// files and folders remembered by Ctrl+C / Ctrl+X, for Ctrl+V
@@ -364,6 +365,7 @@ impl App {
             hidden_with_question: false,
             can_hide,
             window: st.window,
+            rename_presets: st.rename_presets,
             state_file,
             start_hidden: false,
         };
@@ -404,6 +406,7 @@ impl App {
             views: [self.panels[0].view.clone(), self.panels[1].view.clone()],
             split: self.split,
             window: self.window,
+            rename_presets: self.rename_presets.clone(),
         }
     }
 
@@ -844,7 +847,14 @@ impl App {
             }
         }
         if let Some(mut w) = self.rename.take() {
-            match w.show(ctx, size, enter) {
+            match w.show(ctx, size, enter, &mut self.rename_presets) {
+                multiren::Outcome::Edit(list) => {
+                    let editor = self.cfg.editor.clone();
+                    if let Err(e) = self.run_tool(&editor, &list) {
+                        w.edit_failed(format!("Cannot start the editor \"{editor}\": {e}"));
+                    }
+                    self.rename = Some(w);
+                }
                 multiren::Outcome::None => self.rename = Some(w),
                 multiren::Outcome::Close => {}
                 multiren::Outcome::Apply(pairs) => {
@@ -852,8 +862,8 @@ impl App {
                     let h = self.hidden();
                     let news: Vec<String> = pairs
                         .iter()
-                        .filter(|(o, n)| o.as_os_str() != std::ffi::OsStr::new(n))
-                        .map(|(_, n)| n.clone())
+                        .filter(|(o, n)| o != n)
+                        .map(|(_, n)| n.to_string_lossy().into_owned())
                         .collect();
                     let t = self.tab();
                     if t.loc.fs_dir() == Some(w.dir.as_path()) {

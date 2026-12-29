@@ -24,10 +24,11 @@ against your version before relying on a detail.
 - Two panels, tabs per panel, function-key bar (F3 view, F5 copy, F6 move, F7 new folder, F8 delete).
 - Total Commander default hotkeys, rebindable in `config.toml`.
 - Quick search, selection by mask (`+`, `-`, `*`), Insert/Space selection.
-- Multi-rename tool (`Ctrl+M`) with `[N]`, `[E]`, `[C]` style masks and a live preview.
+- Multi-rename tool (`Ctrl+M`) with `[N]`, `[E]`, `[C]` style masks, regular expressions, presets, names edited as text, and a live preview.
 - Search window (`Alt+F7`) by name, content and size.
 - Directory hotlist (`Ctrl+D`), per-panel sort and columns.
 - Built-in viewer (text, hex, several code pages), checksums, symbolic and hard links, properties and chmod.
+- Archives as folders: browse, extract and create (zip, 7z, tar.gz; other tars and RAR read-only).
 - Copy/move queue with pause, speed and time left, conflict dialog with "apply to all".
 - Light and dark themes, system tray.
 
@@ -60,7 +61,6 @@ These exist in Double Commander, Total Commander or both and are missing from wi
 
 ### Not built yet (still on the wish-list)
 
-- Archives as folders (browse, pack and unpack zip, tar, 7z and so on). This is parked for later and is the biggest gap in daily use.
 - Directory synchronization and folder comparison.
 - Quick filter (show only matching files in a panel).
 - Searching by date.
@@ -76,5 +76,5 @@ These exist in Double Commander, Total Commander or both and are missing from wi
 ## When to pick which
 
 - **wincom**: you want a fast, light two-panel manager on Linux with the Total Commander keys, and you are happy to edit a TOML file.
-- **Double Commander**: you need archives, synchronization, plugins, a settings GUI or other operating systems.
+- **Double Commander**: you need synchronization, plugins, a settings GUI or other operating systems.
 - **Total Commander**: you work on Windows, or you depend on its plugin ecosystem and built-in FTP.

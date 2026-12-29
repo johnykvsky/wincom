@@ -273,11 +273,7 @@ impl Tab {
             })
             .map(|e| {
                 (
-                    wincom_core::rename::Item {
-                        name: e.raw.to_string_lossy().into_owned(),
-                        is_dir: e.is_dir,
-                        mtime: e.mtime,
-                    },
+                    wincom_core::rename::Item::new(&e.raw, e.is_dir, e.mtime),
                     e.raw.clone(),
                 )
             })

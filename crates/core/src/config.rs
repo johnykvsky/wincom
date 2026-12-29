@@ -505,6 +505,8 @@ pub struct State {
     /// left panel's share of the width (0.2..0.8)
     pub split: f32,
     pub window: WindowSize,
+    /// saved settings of the multi-rename tool
+    pub rename_presets: BTreeMap<String, crate::rename::Opts>,
 }
 
 /// Size of the main window, for the next start. Its position is left to the desktop.
@@ -561,6 +563,7 @@ impl Default for State {
             views: [PanelView::default(), PanelView::default()],
             split: 0.5,
             window: WindowSize::default(),
+            rename_presets: BTreeMap::new(),
         }
     }
 }
@@ -588,7 +591,7 @@ impl State {
         (
             State::default(),
             Some(format!(
-                "state.json: {problem}\nOpen tabs and columns start anew. {kept}"
+                "state.json: {problem}\nOpen tabs, columns and multi-rename presets start anew. {kept}"
             )),
         )
     }
@@ -733,6 +736,25 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         Config::set_value_at(&p, "theme", "light".into()).unwrap();
         assert_eq!(Config::reload_from(&p).unwrap().theme, "light");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_presets_are_remembered() {
+        let d = tmp("presets");
+        let p = d.join("state.json");
+        std::fs::write(&p, r#"{ "left": ["/a"] }"#).unwrap();
+        let (mut st, problem) = State::load_from(&p);
+        assert!(problem.is_none(), "a file from before there were presets");
+        let o = crate::rename::Opts {
+            find: r"(\d+)".into(),
+            regex: true,
+            case: crate::rename::CaseMode::Words,
+            ..Default::default()
+        };
+        st.rename_presets.insert("My \"photos\"".into(), o);
+        st.save_to(&p);
+        assert_eq!(State::load_from(&p), (st, None));
         let _ = std::fs::remove_dir_all(&d);
     }
 

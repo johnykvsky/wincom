@@ -252,9 +252,51 @@ impl Default for Sort {
     }
 }
 
-/// Case-insensitive "natural" comparison: digit runs compare numerically.
-pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
+/// The accented lower-case letters, each group behind the letter it is sorted after.
+const ACCENTED: &[&str] = &[
+    "aàáâãäåæāăą",
+    "cçćĉċč",
+    "dðďđ",
+    "eèéêëēĕėęě",
+    "gĝğġģ",
+    "hĥħ",
+    "iìíîïĩīĭįı",
+    "jĵ",
+    "kķ",
+    "lĺļľŀł",
+    "nñńņňŋ",
+    "oòóôõöøōŏőœ",
+    "rŕŗř",
+    "sßśŝşšș",
+    "tþţťŧț",
+    "uùúûüũūŭůűų",
+    "wŵ",
+    "yýÿŷ",
+    "zźżž",
+];
+
+/// Where a lower-case letter is sorted: an accented one right after its plain letter, as a letter of its own
+/// (`l`, `ł`, `m`), instead of after `z`.
+fn letter_key(c: char) -> (char, char) {
+    if c.is_ascii() {
+        return (c, c);
+    }
+    let group = ACCENTED.iter().find(|g| g.contains(c));
+    (group.and_then(|g| g.chars().next()).unwrap_or(c), c)
+}
+
+/// The character of `s` that byte `i` belongs to.
+fn char_at(s: &str, mut i: usize) -> Option<char> {
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    s[i..].chars().next()
+}
+
+/// "Natural" comparison of lower-case names: digit runs compare numerically, accented letters follow their plain
+/// letter.
+pub fn natural_cmp(sa: &str, sb: &str) -> Ordering {
+    let (a, b) = (sa.as_bytes(), sb.as_bytes());
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
         if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
@@ -273,7 +315,12 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             }
         } else {
             if a[i] != b[j] {
-                return a[i].cmp(&b[j]);
+                if a[i].is_ascii() && b[j].is_ascii() {
+                    return a[i].cmp(&b[j]);
+                }
+                // everything before is equal, so both are inside the character that differs
+                let key = |s, i| char_at(s, i).map(letter_key);
+                return key(sa, i).cmp(&key(sb, j));
             }
             i += 1;
             j += 1;
@@ -290,39 +337,49 @@ fn lower(s: &str) -> impl Iterator<Item = char> + '_ {
     s.chars().flat_map(char::to_lowercase)
 }
 
-/// Sorts entries: directories always first, then by the chosen key.
+/// By name; only the same name is equal, so the order never depends on how the disk lists the files.
+fn by_name(a: &Entry, b: &Entry) -> Ordering {
+    natural_cmp(&a.name_lower, &b.name_lower)
+        .then_with(|| a.name_lower.cmp(&b.name_lower))
+        .then_with(|| a.name.cmp(&b.name))
+}
+
+/// Sorts entries: directories always first, then by the chosen key. Equal sizes and dates are sorted by name, always
+/// from A to Z.
 pub fn sort_entries(v: &mut [Entry], s: Sort) {
     v.sort_by(|a, b| {
         b.is_dir.cmp(&a.is_dir).then_with(|| {
             let o = match s.key {
-                SortKey::Name => natural_cmp(&a.name_lower, &b.name_lower),
+                SortKey::Name => by_name(a, b),
                 SortKey::Ext => lower(a.ext())
-                    .cmp(lower(b.ext()))
-                    .then_with(|| natural_cmp(&a.name_lower, &b.name_lower)),
+                    .map(letter_key)
+                    .cmp(lower(b.ext()).map(letter_key))
+                    .then_with(|| by_name(a, b)),
                 SortKey::Size => {
                     if a.is_dir {
-                        natural_cmp(&a.name_lower, &b.name_lower)
+                        by_name(a, b)
                     } else {
                         a.size.cmp(&b.size)
                     }
                 }
                 SortKey::Date => a.mtime.cmp(&b.mtime),
             };
-            if s.reverse {
-                o.reverse()
-            } else {
-                o
-            }
+            let o = if s.reverse { o.reverse() } else { o };
+            o.then_with(|| by_name(a, b))
         })
     });
 }
 
-/// Returns (free, total) bytes of the filesystem containing `path`.
+/// Returns (free, total) bytes of the filesystem containing `path`; `None` when it does not tell (some FUSE
+/// filesystems and /proc report a size of 0, which does not mean that they are full).
 pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    if st.f_blocks == 0 {
         return None;
     }
     let bs = st.f_frsize as u64;
@@ -417,6 +474,46 @@ mod tests {
             Ordering::Equal.then(Ordering::Equal)
         );
         assert_eq!(natural_cmp("abc", "abd"), Ordering::Less);
+    }
+    #[test]
+    fn accented_letters_follow_their_plain_letter() {
+        let sorted = [
+            "1", "ala", "azot", "ąb", "bal", "cz", "ćma", "lis", "lz", "łoś", "mak", "oz", "óz",
+            "zebra", "źle", "żaba", "żaba2", "żaba10", "жук",
+        ];
+        for (i, a) in sorted.iter().enumerate() {
+            for (j, b) in sorted.iter().enumerate() {
+                assert_eq!(natural_cmp(a, b), i.cmp(&j), "{a} {b}");
+            }
+        }
+    }
+    #[test]
+    fn equal_sizes_and_dates_are_sorted_by_name() {
+        let d = std::env::temp_dir().join(format!("wincom_e_ties_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["c", "a1", "B", "a01", "a10", "big"] {
+            std::fs::write(d.join(n), if n == "big" { "xx" } else { "x" }).unwrap();
+            let f = std::fs::File::open(d.join(n)).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        }
+        let listed = read_dir(&d, true).unwrap();
+        let names = |key, reverse, turned: bool| {
+            let mut v = listed.clone();
+            if turned {
+                v.reverse(); // another order on disk
+            }
+            sort_entries(&mut v, Sort { key, reverse });
+            v.into_iter().map(|e| e.name).collect::<Vec<_>>().join(" ")
+        };
+        for turned in [false, true] {
+            assert_eq!(names(SortKey::Name, false, turned), "a01 a1 a10 B big c");
+            assert_eq!(names(SortKey::Name, true, turned), "c big B a10 a1 a01");
+            assert_eq!(names(SortKey::Size, false, turned), "a01 a1 a10 B c big");
+            assert_eq!(names(SortKey::Size, true, turned), "big a01 a1 a10 B c");
+            assert_eq!(names(SortKey::Date, true, turned), "a01 a1 a10 B big c");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
     fn sizes() {

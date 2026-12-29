@@ -326,7 +326,10 @@ impl App {
                 let mime = ow::mime_of(&path);
                 let def = mime.as_deref().and_then(ow::default_app_id);
                 let apps = mime
-                    .map(|mm| ow::apps_for(&all, &mm, def.as_deref()))
+                    .map(|mm| {
+                        let lineage = ow::mime_lineage(&mm);
+                        ow::apps_for(&all, &lineage, def.as_deref(), &ow::associations())
+                    })
                     .unwrap_or_default();
                 let _ = tx.send((all, apps));
                 c.request_repaint();

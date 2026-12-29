@@ -1,5 +1,6 @@
 //! Modal dialogs, including the "file already exists" question.
 use super::*;
+use wincom_core::ops::OnFailure;
 
 pub(super) enum InputKind {
     Copy(Vec<PathBuf>),
@@ -257,9 +258,17 @@ impl App {
         }
         // a typed relative target is relative to the other panel
         let other = self.other_tab().loc.host_dir().to_path_buf();
+        // the suggested folder left as it was: that very folder, even if its name cannot be shown exactly
+        let target = |text: &str| {
+            if text == folder_text(&other) {
+                other.clone()
+            } else {
+                expand(text, &other)
+            }
+        };
         match kind {
             InputKind::Copy(src) => {
-                let d = expand(&text, &other);
+                let d = target(&text);
                 self.start_op(OpKind::Copy, src, Some(d), !queued);
             }
             InputKind::CopyHere(src) => {
@@ -272,7 +281,7 @@ impl App {
                 self.start_op(OpKind::Copy, vec![src], Some(d), !queued);
             }
             InputKind::Move(src) => {
-                let d = expand(&text, &other);
+                let d = target(&text);
                 self.start_op(OpKind::Move, src, Some(d), !queued);
             }
             InputKind::Password(file, retry) => {
@@ -285,7 +294,7 @@ impl App {
                 self.queue.tick();
             }
             InputKind::Extract(a, nodes) => {
-                let d = expand(&text, &other);
+                let d = target(&text);
                 self.queue.add_extract(a, nodes, d, !queued);
                 self.queue.tick();
             }
@@ -399,16 +408,54 @@ impl App {
         }
     }
 
-    /// The conflict question of the first operation that is waiting for an answer.
+    /// The question of the first operation that is waiting for an answer.
     /// `keys`: no other dialog is open, so Enter and Esc belong to this one.
     pub(super) fn show_pending_conflict(&mut self, ctx: &egui::Context, keys: bool) {
-        let pending = self.queue.jobs.iter().find_map(|j| {
-            j.progress.clone().and_then(|p| {
-                let c = p.conflict.lock().unwrap().clone();
-                c.map(|c| (p, c))
-            })
-        });
-        if let Some((p, c)) = pending {
+        let mut waiting = self.queue.jobs.iter().filter(|j| j.waiting_for_user());
+        let Some((p, title)) =
+            waiting.find_map(|j| Some((j.progress.clone()?, Self::job_title(j))))
+        else {
+            return;
+        };
+        let no_space = *p.no_space.lock().unwrap();
+        if let Some(n) = no_space {
+            match ask_no_space(ctx, &title, &n, keys, self.modal.is_none()) {
+                Confirm::Yes => p.continue_anyway(),
+                Confirm::No => p.cancel.store(true, Relaxed),
+                _ => {}
+            }
+            return;
+        }
+        let failure = p.failure.lock().unwrap().clone();
+        if let Some(f) = failure {
+            let (answer, cancel) = ask_failure(ctx, &title, &f, keys, self.modal.is_none());
+            if cancel {
+                p.cancel.store(true, Relaxed);
+            } else if let Some(a) = answer {
+                p.answer_failure(a);
+            }
+            return;
+        }
+        let bad_names = p.bad_names.lock().unwrap().clone();
+        if let Some(names) = bad_names {
+            match ask_bad_names(ctx, &title, &names, keys, self.modal.is_none()) {
+                Confirm::Yes => p.continue_anyway(),
+                Confirm::No => p.cancel.store(true, Relaxed),
+                _ => {}
+            }
+            return;
+        }
+        let trash_failed = p.trash_failed.lock().unwrap().clone();
+        if let Some(items) = trash_failed {
+            match ask_trash_failed(ctx, &items, keys, self.modal.is_none()) {
+                Confirm::Yes => p.answer_trash(true),
+                Confirm::No => p.answer_trash(false),
+                _ => {}
+            }
+            return;
+        }
+        let conflict = p.conflict.lock().unwrap().clone();
+        if let Some(c) = conflict {
             self.show_conflict(ctx, &p, &c, keys);
         }
     }
@@ -458,6 +505,184 @@ pub(super) fn ask(
         (_, _, true) => Confirm::Yes,
         _ => Confirm::Open,
     }
+}
+
+/// Not enough space for the operation `what`: go on?
+pub(super) fn ask_no_space(
+    ctx: &egui::Context,
+    what: &str,
+    n: &ops::NoSpace,
+    keys: bool,
+    enabled: bool,
+) -> Confirm {
+    let text = format!(
+        "{n}.\nSparse files may need less than this. If the disk does fill up, files already finished are kept."
+    );
+    let buttons = ["Cancel operation", "Continue anyway"];
+    ask_careful(
+        ctx,
+        "Not enough free space",
+        what,
+        &text,
+        buttons,
+        keys,
+        enabled,
+    )
+}
+
+/// The trash did not take `items`: delete them for good?
+pub(super) fn ask_trash_failed(
+    ctx: &egui::Context,
+    items: &[ops::TrashFailure],
+    keys: bool,
+    enabled: bool,
+) -> Confirm {
+    let line = |i: &ops::TrashFailure| format!("{}\n    {}", i.path.display(), i.error);
+    let mut text = short_list(items.iter().map(line));
+    text += "\nDelete permanently instead? This cannot be undone.";
+    let what = match items.len() {
+        1 => "This could not be moved to the trash:".into(),
+        n => format!("These {n} items could not be moved to the trash:"),
+    };
+    let buttons = ["Keep", "Delete permanently"];
+    ask_careful(
+        ctx,
+        "Trash does not work here",
+        &what,
+        &text,
+        buttons,
+        keys,
+        enabled,
+    )
+}
+
+/// Up to ten lines, and how many more there are.
+fn short_list(lines: impl ExactSizeIterator<Item = String>) -> String {
+    const SHOWN: usize = 10;
+    let more = lines.len().saturating_sub(SHOWN);
+    let mut text: String = lines.take(SHOWN).map(|l| l + "\n").collect();
+    if more > 0 {
+        text += &format!("... and {more} more\n");
+    }
+    text
+}
+
+/// The destination cannot store `names`: go on with the rest?
+pub(super) fn ask_bad_names(
+    ctx: &egui::Context,
+    what: &str,
+    names: &[PathBuf],
+    keys: bool,
+    enabled: bool,
+) -> Confirm {
+    let text = format!(
+        "{}.\nThese would be left out, folders with everything in them:\n\n{}",
+        wincom_core::fsx::DOS_NAME_PROBLEM,
+        short_list(names.iter().map(|n| n.display().to_string()))
+    );
+    let buttons = ["Cancel operation", "Continue without them"];
+    ask_careful(
+        ctx,
+        "Names this drive cannot store",
+        what,
+        &text,
+        buttons,
+        keys,
+        enabled,
+    )
+}
+
+/// Something failed: the answer, and whether to cancel the whole operation. Enter skips, which loses nothing.
+pub(super) fn ask_failure(
+    ctx: &egui::Context,
+    what: &str,
+    f: &ops::Failure,
+    keys: bool,
+    enabled: bool,
+) -> (Option<OnFailure>, bool) {
+    let key = |k| keys && ctx.input(|i| i.key_pressed(k));
+    let (enter, mut cancel, mut answer) = (key(Key::Enter), key(Key::Escape), None);
+    let shown = egui::Window::new("Something went wrong")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            if !enabled {
+                ui.disable();
+            }
+            let first = just_opened(ui);
+            ui.label(egui::RichText::new(what).strong());
+            ui.label(format!("{}\n{}", f.path.display(), f.error));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Retry").clicked() {
+                    answer = Some(OnFailure::Retry);
+                }
+                if default_focused(ui, "Skip", enter, first && keys) {
+                    answer = Some(OnFailure::Skip);
+                }
+                if ui
+                    .button("Skip all")
+                    .on_hover_text("Leave out everything that fails, without asking again")
+                    .clicked()
+                {
+                    answer = Some(OnFailure::SkipAll);
+                }
+                ui.add_space(20.0);
+                cancel |= ui.button("Cancel operation").clicked();
+            });
+        });
+    if keys {
+        hold(ctx, &shown);
+    } else if let (true, Some(w)) = (enabled, &shown) {
+        ctx.move_to_top(w.response.layer_id);
+    }
+    (answer, cancel)
+}
+
+/// A question where Enter and Esc mean the harmless answer, the first of the two `buttons`.
+fn ask_careful(
+    ctx: &egui::Context,
+    title: &str,
+    what: &str,
+    text: &str,
+    buttons: [&str; 2],
+    keys: bool,
+    enabled: bool,
+) -> Confirm {
+    let key = |k| keys && ctx.input(|i| i.key_pressed(k));
+    let (enter, mut no, mut yes) = (key(Key::Enter), key(Key::Escape), false);
+    let shown = egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            if !enabled {
+                ui.disable();
+            }
+            let first = just_opened(ui);
+            ui.label(egui::RichText::new(what).strong());
+            ui.label(text);
+            ui.horizontal(|ui| {
+                no |= default_focused(ui, buttons[0], enter, first && keys);
+                yes = ui.button(buttons[1]).clicked();
+            });
+        });
+    if keys {
+        hold(ctx, &shown);
+    } else if let (true, Some(w)) = (enabled, &shown) {
+        ctx.move_to_top(w.response.layer_id);
+    }
+    match (no, yes) {
+        (true, _) => Confirm::No,
+        (_, true) => Confirm::Yes,
+        _ => Confirm::Open,
+    }
+}
+
+/// A folder as the copy, move and extract dialogs suggest it.
+pub(super) fn folder_text(dir: &Path) -> String {
+    dir.display().to_string() + "/"
 }
 
 /// Where F2 renames to. `None` = nothing to do (the text is unchanged, which also keeps names that are not
@@ -604,6 +829,12 @@ pub(super) fn ask_conflict(
                         "Put the contents of \"{}\" into the existing folder?\nFiles that exist in both are asked about one by one.",
                         c.src.display()
                     ));
+                    if let Some(to) = &c.link_to {
+                        ui.label(format!(
+                            "The existing folder is a symbolic link to \"{}\": the files go there.",
+                            to.display()
+                        ));
+                    }
                 } else {
                     egui::Grid::new("cf")
                         .num_columns(3)
@@ -651,10 +882,21 @@ pub(super) fn ask_conflict(
                     if skip.clicked() || (enter && !c.is_dir) {
                         decision = Some(Decision::Skip);
                     }
-                    if !c.is_dir && ui.button("Overwrite if newer").clicked() {
-                        decision = Some(Decision::Newer);
-                    }
                 });
+                if !c.is_dir {
+                    ui.horizontal(|ui| {
+                        ui.label("Overwrite if the new file is:");
+                        for (text, d) in [
+                            ("Newer", Decision::Newer),
+                            ("Larger", Decision::Larger),
+                            ("Smaller", Decision::Smaller),
+                        ] {
+                            if ui.button(text).clicked() {
+                                decision = Some(d);
+                            }
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     let button =
                         ui.add_enabled(name_problem.is_none(), egui::Button::new("Rename to:"));

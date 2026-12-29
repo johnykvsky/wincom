@@ -310,7 +310,7 @@ impl App {
                 let Some(dest) = self.other_fs_dir() else {
                     return;
                 };
-                let dest = dest.display().to_string() + "/";
+                let dest = dialogs::folder_text(&dest);
                 let (verb, kind) = if a == Action::Copy {
                     ("Copy", InputKind::Copy(src.clone()))
                 } else {
@@ -572,7 +572,7 @@ impl App {
         self.modal = Some(Modal::Input {
             title: "Extract".into(),
             label: format!("Extract \"{what}\" to:\n(a folder that does not exist yet is created)"),
-            text: dest.display().to_string() + "/",
+            text: dialogs::folder_text(&dest),
             kind: InputKind::Extract(a, nodes),
             first: true,
         });

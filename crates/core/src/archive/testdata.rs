@@ -114,7 +114,14 @@ pub fn tar_bytes(entries: &[TarEntry]) -> Vec<u8> {
         octal(&mut h[100..108], e.mode as u64);
         octal(&mut h[108..116], 1000);
         octal(&mut h[116..124], 1000);
-        octal(&mut h[124..136], e.declared.unwrap_or(e.data.len() as u64));
+        let size = e.declared.unwrap_or(e.data.len() as u64);
+        if size < 1 << 33 {
+            octal(&mut h[124..136], size);
+        } else {
+            // too big for the digits: binary, marked by the first byte
+            h[124] = 0x80;
+            h[128..136].copy_from_slice(&size.to_be_bytes());
+        }
         octal(&mut h[136..148], 1_700_000_000);
         h[156] = e.kind;
         h[157..157 + e.link.len()].copy_from_slice(e.link);

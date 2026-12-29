@@ -93,7 +93,7 @@ fn rename_items_carry_raw_names_and_real_text() {
     at(&mut t, "plain.txt");
     let items = t.rename_items();
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].0.name, "plain.txt");
+    assert_eq!(items[0].1, "plain.txt");
     for e in t.entries.clone() {
         if !e.is_parent {
             t.selected.insert(e.name);
@@ -105,9 +105,13 @@ fn rename_items_carry_raw_names_and_real_text() {
         .iter()
         .find(|(_, r)| r.as_bytes() == b"f\xff")
         .unwrap();
-    assert!(
-        !it.0.name.contains('~'),
-        "templates never see the display suffix"
+    let same = wincom_core::rename::Opts::default();
+    assert_eq!(
+        wincom_core::rename::Namer::new(&same)
+            .unwrap()
+            .name(&it.0, 0),
+        it.1,
+        "templates see the name on disk, not the display suffix"
     );
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -125,7 +129,7 @@ fn multi_rename_window_hands_over_raw_names() {
     let mut w = multiren::RenameWin::new(d.clone(), t.rename_items());
     w.set_name_mask("fixed");
     let pairs = w.final_pairs().unwrap();
-    assert_eq!(pairs, [(raw.clone(), "fixed".to_string())]);
+    assert_eq!(pairs, [(raw.clone(), "fixed".into())]);
     assert!(wincom_core::rename::apply(&d, &pairs).is_empty());
     assert_eq!(std::fs::read_to_string(d.join("fixed")).unwrap(), "RAW");
     assert_eq!(
@@ -491,6 +495,8 @@ fn enter_on_a_conflict_loses_nothing() {
             Decision::Overwrite => "overwrite",
             Decision::Skip => "skip",
             Decision::Newer => "newer",
+            Decision::Larger => "larger",
+            Decision::Smaller => "smaller",
             Decision::Rename(_) => "rename",
         })
     };
@@ -498,9 +504,17 @@ fn enter_on_a_conflict_loses_nothing() {
     assert_eq!(answer(false, &[n, n, enter], true), Some("skip"));
     assert_eq!(answer(true, &[n, n, enter], true), Some("overwrite"));
     assert_eq!(answer(false, &[n, n, tab, enter], true), Some("newer"));
-    // Skip, Overwrite if newer, Rename to, the name field
+    assert_eq!(
+        answer(false, &[n, n, tab, tab, enter], true),
+        Some("larger")
+    );
     assert_eq!(
         answer(false, &[n, n, tab, tab, tab, enter], true),
+        Some("smaller")
+    );
+    // Skip, Newer, Larger, Smaller, Rename to, the name field
+    assert_eq!(
+        answer(false, &[n, n, tab, tab, tab, tab, tab, enter], true),
         Some("rename")
     );
     assert_eq!(
@@ -508,6 +522,80 @@ fn enter_on_a_conflict_loses_nothing() {
         None,
         "another dialog is open"
     );
+}
+
+/// Enter and Esc never fill a disk; only "Continue anyway" does.
+#[test]
+fn enter_does_not_continue_without_space() {
+    let answer = |keys: &[Option<Key>], enabled: bool| {
+        let n = ops::NoSpace { needed: 2, free: 1 };
+        let mut got = dialogs::Confirm::Open;
+        frames(keys, |ctx, _, _| {
+            if got == dialogs::Confirm::Open {
+                got = dialogs::ask_no_space(ctx, "Copy x", &n, enabled, enabled);
+            }
+        });
+        got
+    };
+    use dialogs::Confirm::{No, Open, Yes};
+    let (n, tab, enter) = (None, Some(Key::Tab), Some(Key::Enter));
+    assert_eq!(answer(&[n, n, enter], true), No);
+    assert_eq!(answer(&[n, n, Some(Key::Escape)], true), No);
+    assert_eq!(answer(&[n, n, tab, enter, n], true), Yes);
+    assert_eq!(
+        answer(&[n, n, enter], false),
+        Open,
+        "another dialog is open"
+    );
+}
+
+/// Enter and Esc keep the files the trash did not take; only "Delete permanently" deletes them.
+#[test]
+fn enter_does_not_delete_what_the_trash_refused() {
+    let answer = |keys: &[Option<Key>], enabled: bool| {
+        let mut got = dialogs::Confirm::Open;
+        frames(keys, |ctx, _, _| {
+            if got == dialogs::Confirm::Open {
+                got = dialogs::ask_trash_failed(ctx, &[], enabled, enabled);
+            }
+        });
+        got
+    };
+    use dialogs::Confirm::{No, Open, Yes};
+    let (n, tab, enter) = (None, Some(Key::Tab), Some(Key::Enter));
+    assert_eq!(answer(&[n, n, enter], true), No);
+    assert_eq!(answer(&[n, n, Some(Key::Escape)], true), No);
+    assert_eq!(answer(&[n, n, tab, enter, n], true), Yes);
+    assert_eq!(answer(&[n, n, enter], false), Open);
+}
+
+/// Enter on a failure skips it, Esc cancels; the other answers need Tab or a click.
+#[test]
+fn enter_on_a_failure_skips_it() {
+    use ops::OnFailure::*;
+    let answer = |keys: &[Option<Key>], enabled: bool| {
+        let f = ops::Failure {
+            path: "/x".into(),
+            error: "e".into(),
+        };
+        let mut got = (None, false);
+        frames(keys, |ctx, _, _| {
+            if got == (None, false) {
+                got = dialogs::ask_failure(ctx, "Copy x", &f, enabled, enabled);
+            }
+        });
+        got
+    };
+    let (n, tab, enter) = (None, Some(Key::Tab), Some(Key::Enter));
+    assert_eq!(answer(&[n, n, enter], true), (Some(Skip), false));
+    assert_eq!(answer(&[n, n, tab, enter, n], true), (Some(SkipAll), false));
+    assert_eq!(answer(&[n, n, tab, tab, enter, n], true), (None, true));
+    assert_eq!(
+        answer(&[n, n, tab, tab, tab, enter, n], true),
+        (Some(Retry), false)
+    );
+    assert_eq!(answer(&[n, n, Some(Key::Escape)], true), (None, true));
+    assert_eq!(answer(&[n, n, enter], false), (None, false));
 }
 
 /// F5 / F6 style dialogs: Enter confirms from the text field and also when nothing has the focus.
@@ -543,9 +631,35 @@ fn enter_applies_the_multi_rename() {
             assert_eq!(applied, 0, "nothing to rename yet");
             w.set_name_mask("b");
         }
-        applied += matches!(w.show(ctx, 14.0, enter), multiren::Outcome::Apply(_)) as u32;
+        applied += matches!(
+            w.show(ctx, 14.0, enter, &mut Default::default()),
+            multiren::Outcome::Apply(_)
+        ) as u32;
     });
     assert_eq!(applied, 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The list is read when it is saved, and once more before the files are renamed.
+#[test]
+fn names_edited_as_text() {
+    let d = tmp("mren_edit");
+    for n in ["a.txt", "b.txt"] {
+        std::fs::write(d.join(n), n).unwrap();
+    }
+    let mut t = loaded(&d);
+    t.selected.extend(["a.txt".to_string(), "b.txt".into()]);
+    let mut w = multiren::RenameWin::new(d.clone(), t.rename_items());
+    w.set_name_mask("x[N]");
+    let list = w.edit();
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), "xa.txt\nxb.txt\n");
+    std::fs::write(&list, "one line\n").unwrap();
+    assert!(w.final_pairs().is_none(), "a line is missing");
+    std::fs::write(&list, "b.txt\na.txt\n").unwrap();
+    assert!(wincom_core::rename::apply(&d, &w.final_pairs().unwrap()).is_empty());
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "b.txt");
+    drop(w);
+    assert!(!list.exists(), "the list goes away with the window");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -627,7 +741,7 @@ fn dialogs_keep_focus_and_clicks() {
                     "delete" => drop(dialogs::ask(cx, "Delete", "Delete it?", false, true)),
                     "props" => drop(props.show(cx, false)),
                     "checksum" => drop(sums.show(cx, &pal, false)),
-                    "rename" => drop(ren.show(cx, 14.0, false)),
+                    "rename" => drop(ren.show(cx, 14.0, false, &mut Default::default())),
                     "search" => drop(find.show(cx, 14.0, false)),
                     _ => drop(dialogs::ask_conflict(
                         cx,
@@ -681,6 +795,7 @@ fn conflict(is_dir: bool) -> ops::Conflict {
         src_mtime: None,
         dst_mtime: None,
         is_dir,
+        link_to: None,
         suggested: "x (2)".into(),
         problem: None,
     }
@@ -1134,4 +1249,58 @@ fn the_mouse_works_in_a_dialog() {
     }
     assert!(closed);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// F5 with the suggested folder left as it is copies into the other panel's folder, even when the name of that
+/// folder cannot be shown exactly.
+#[test]
+fn copy_goes_to_a_folder_with_an_odd_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = tmp("odd_target");
+    let odd = d.join(std::ffi::OsStr::from_bytes(b"to\xff"));
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::write(d.join("f"), "x").unwrap();
+    let ctx = egui::Context::default();
+    let (mut app, _tray) = app_in(&d, &ctx);
+    app.panels[0].tabs = vec![loaded(&d)];
+    app.panels[1].tabs = vec![loaded(&odd)];
+    (app.panels[0].active, app.panels[1].active, app.active) = (0, 0, 0);
+    at(app.tab(), "f");
+    app.action(Action::Copy);
+    let Some(Modal::Input { text, kind, .. }) = app.modal.take() else {
+        panic!("no copy dialog");
+    };
+    app.finish_input(kind, text, false);
+    let p = app.queue.jobs[0].progress.clone().unwrap();
+    wait_while(|| !p.finished.load(Relaxed));
+    assert!(odd.join("f").exists());
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2, "no new folder");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Commands get the file's exact name, also when it is not valid UTF-8.
+#[test]
+fn commands_get_the_exact_file_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let os = std::ffi::OsStr::from_bytes;
+    let odd = Path::new(os(b"/d/\xff b"));
+    assert_eq!(
+        launch::tool_argv("vim -R", odd),
+        ["vim".as_ref(), "-R".as_ref(), odd.as_os_str()]
+    );
+    assert_eq!(
+        launch::tool_argv("x --f={file} y", odd),
+        [os(b"x"), os(b"--f=/d/\xff b"), os(b"y")]
+    );
+    assert!(launch::tool_argv("", odd).is_empty());
+    assert_eq!(launch::sh_quote(os(b"/a-b.c")), "/a-b.c");
+    assert_eq!(launch::sh_quote(os(b"")), "''");
+    assert_eq!(launch::sh_quote(os(b"it's \xff")), os(b"'it'\\''s \xff'"));
+    let cfg = Config {
+        terminal_run: ["t", "--in={dir}", "{cmd}"].map(String::from).to_vec(),
+        ..Config::default()
+    };
+    // `{cmd}` in the name of the folder is just a name
+    let argv = launch::terminal_run_argv(&cfg, Path::new("/{cmd}"), os(b"run \xff")).unwrap();
+    assert_eq!(argv, [os(b"t"), os(b"--in=/{cmd}"), os(b"run \xff")]);
 }

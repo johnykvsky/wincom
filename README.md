@@ -69,16 +69,18 @@ Dragging a selected entry takes the whole selection, dragging any other entry ta
 
 ## Viewer (F3)
 Opens in its own window; reads the file on demand, so any size opens instantly. Text only: no image/audio/video preview.
+System files without a size (`/proc`, `/sys`) are shown too, up to 16 MiB, as they were when opened.
 - **Keys**: see [SHORTCUTS.md](SHORTCUTS.md#viewer-f3).
-- **Find** (`Ctrl+F`, `F3` or `F7`): `Enter` or `F3` = next, `Shift+Enter` or `Shift+F3` = previous, wraps around, "Match case" (otherwise ASCII case is ignored); the match is highlighted.
+- **Find** (`Ctrl+F`, `F3` or `F7`): `Enter` or `F3` = next, `Shift+Enter` or `Shift+F3` = previous, wraps around, "Match case" (otherwise case is ignored); the match is highlighted.
   In hex mode type hex bytes (`65 6e 74`) or text.
 - **Select & copy**: drag with the mouse to select (Shift+click extends, dragging past the top/bottom edge scrolls), `Ctrl+A` selects all;
   `Ctrl+C` or right-click → "Copy to clipboard" copies it (at most 64 MiB). In hex mode a selection made in the hex column copies
   as hex bytes (`41 0A FF`), one made in the ASCII column as the characters shown.
+- **Word wrap** (`4`, View menu): lines break between words.
 - **Go to** (`Ctrl+G`): a line number, a byte offset (decimal or `0x1F40`) or a percentage.
-- **Encoding** (menu, or `E` = next): auto-detected (UTF-8, UTF-16 with BOM, else Latin-1) and switchable to UTF-8, UTF-16 LE/BE, ISO-8859-1/2/15,
-  Windows-1250/1251/1252, KOI8-R. The current one is shown in the status bar. Files with NUL bytes open in hex.
-- **Follow** (`F`, View menu): like `tail -f` - stays at the end while the file grows; scrolling up stops it. Handles truncated / rotated files.
+- **Encoding** (menu, or `E` = next): auto-detected (UTF-8, UTF-16, else Windows-1250 or ISO-8859-2 with a Central European locale, else Latin-1) and switchable to UTF-8, UTF-16 LE/BE, ISO-8859-1/2/15,
+  Windows-1250/1251/1252, KOI8-R. The current one is shown in the status bar. Other files with NUL bytes open in hex.
+- **Follow** (`F`, View menu): like `tail -f` - stays at the end while the file grows; scrolling up stops it. Handles truncated / rotated files (also when a new file takes the name).
 Set `internal_viewer = false` in config.toml to use the external `viewer` command instead.
 
 ## Archives
@@ -92,7 +94,7 @@ archive) opens any of them as an archive. The format is recognised by the file's
   typing a folder that does not exist yet creates it. It is a normal operation: progress, pause, cancel, "Add to
   queue (F2)", and the same questions as copy when files or folders already exist.
 - Extraction is careful with untrusted archives: nothing is written outside the target folder (`../` paths are left
-  out, symlinks pointing outside it are not created and are reported), an entry larger than it claims is stopped,
+  out, absolute paths go below the target folder, symlinks pointing outside it are not created and are reported), an entry larger than it claims is stopped,
   a damaged entry leaves no half-written file, and setuid/setgid bits are dropped.
 - **F3 / F4 / Enter on a file inside an archive** extract it to a private temporary folder (`$XDG_RUNTIME_DIR`, or
   the cache folder for big files) and view / edit / open that copy. The copy is read-only - changes are not saved
@@ -124,16 +126,24 @@ archive) opens any of them as an archive. The format is recognised by the file's
 - **Copy, cut and paste** (`Ctrl+C` / `Ctrl+X` / `Ctrl+V`): copy or cut the selected files and folders (or the one under the cursor), go to another folder in any
   panel or tab, and paste them there. Cut files stay where they are until pasted, then they are moved. Works within wincom; other applications get the paths as text.
 - **Folder sizes**: Space/Insert on a folder selects it and calculates its size in the background; `Alt+Shift+Enter` calculates all folders.
-- **Copy/move conflicts**: an existing folder is asked about first - merge into it, skip, or rename - with "Apply to all folders";
-  then each existing file - overwrite, skip, overwrite if newer, rename - with "Apply to all files". "Rename to" takes a plain
+- **Copy/move conflicts**: an existing folder is asked about first - merge into it, skip, or rename - with "Apply to all folders"
+  (a symbolic link to a folder counts as that folder, and the question says where it leads);
+  then each existing file - overwrite, skip, overwrite if the new file is newer, larger or smaller, rename - with "Apply to all files". "Rename to" takes a plain
   file name (no `/`, not empty, `.` or `..`, at most 255 bytes). Nothing is ever replaced without your answer, even if a file
   appears while an operation runs.
 - **Properties** (`Alt+Enter`): info and permissions (chmod) for one or many items, tri-state checkboxes for mixed selections, octal entry, optional recursion.
-- **Find files** (`Alt+F7`): name mask, text inside (binary files skipped), size range, subfolders, hidden. Enter starts the search, then goes to the selected file (as does a double-click), F3 views it.
+- **Find files** (`Alt+F7`): name mask, text inside (in any case, also for letters like `ż`; UTF-8, UTF-16, Windows-1250 and ISO-8859-2; binary files skipped), size range, subfolders, hidden. Enter starts the search, then goes to the selected file (as does a double-click), F3 views it.
 - **Multi-rename** (`Ctrl+M`): `[N] [N2-5] [N3,2] [E] [C] [Y][M][D][h][m][s]`, find & replace, case, counter; live preview, collision checks, safe swaps.
-
+  - Counting from the end: `[N-5-]` the last 5 characters, `[N-5,2]` 2 characters from the 5th last, `[N2--3]` from the 2nd to the 3rd last.
+    `[E...]` takes the same ranges.
+  - **Regex**: "Find" is a regular expression ([syntax](https://docs.rs/regex/latest/regex/#syntax)) for the whole name with its extension;
+    `$1` (or `\1`) in the replacement is the first group, `$0` everything found.
+  - **Presets**: save the settings under a name and load them later. They are kept in `state.json`.
+  - **Edit names...** opens the new names in your editor (`editor` in config.toml), one in a line. Save the list to see the names in the preview,
+    then press Rename. Keep the lines in their order: each one belongs to one file.
 - **Checksums** (`Ctrl+Shift+H`, Commands menu, right-click menu): MD5 / SHA-1 / SHA-256 / SHA-512 of the selected files (folders recursively), computed in the
-  background, with "Save as `<name>.sha256`" in `sha256sum` format. With the cursor on a `.md5/.sha1/.sha256/.sha512` file the same key **verifies** it (OK / FAILED / MISSING).
+  background, with "Save as `<name>.sha256`" in `sha256sum` format. With the cursor on a `.md5/.sha1/.sha256/.sha512` file the same key **verifies** it (OK / FAILED / MISSING);
+  the BSD style (`SHA256 (name) = ...`) works too, Windows paths (`sub\file`) are found, and lines that cannot be read are reported.
 - **Links** (`Ctrl+Shift+F5` symbolic, Commands menu for hard links): creates a link to the file under the cursor; the target path is pre-filled with the other panel's folder.
 
 ## Copy / move queue
@@ -142,7 +152,13 @@ archive) opens any of them as an archive. The format is recognised by the file's
 - Operations never block the window: a progress strip under the panels shows the current one (progress, speed, time left, Pause / Cancel).
   `Ctrl+Shift+Q` or **Queue...** opens the **Operations** window: pause/resume, cancel, **Start now**, move up/down, and **Hold queue**
   (queued operations wait while it is on). A conflict (file exists) is asked when the operation reaches it.
-- Before copying, wincom checks that the destination has enough free space (a move on the same filesystem needs none).
+- Before copying or extracting, wincom checks that the destination has enough free space (a move on the same filesystem needs none);
+  if not, it asks whether to continue anyway.
+  When a file cannot be copied, moved, extracted or packed, and trying again may help (a loose USB stick, a lost network drive, a full disk),
+  it asks: retry, skip, skip all, or cancel. Skipped files are listed at the end.
+  Retry goes on with a big file where it stopped, unless the file has changed since.
+  Names that a FAT or exFAT drive cannot store are shown before anything is copied there.
+  When the trash does not take something (a drive without one, no rights), it asks whether to delete it permanently instead.
   Copies keep modification times of files and folders. Quitting while operations run asks once; quitting again
   cancels them, waits until they have stopped (finished files are kept, the half-written one is removed) and then exits.
   Without a tray the window's close button follows the same rules.
@@ -162,5 +178,5 @@ archive) opens any of them as an archive. The format is recognised by the file's
 ## Background loading, live updates, context menu
 - Folders are read and sorted on a worker thread: small ones appear instantly, huge ones show `..` and "Loading..." and fill in when ready (the UI never freezes).
 - The active folder of each panel is watched with inotify, so files created/deleted/renamed elsewhere show up immediately (no polling; idle CPU stays near zero).
-- Right-click a file for a menu: Open, **Open with** (applications registered for the file's MIME type from `.desktop` files, default first),
+- Right-click a file for a menu: Open, **Open with** (applications registered for the file's MIME type or a more general one from `.desktop` files, plus what you added and without what you removed in `mimeapps.list`; default first),
   View, Edit, Copy/Cut/Paste/Move/Rename/Delete, New folder, Copy path, Checksums, Properties. The clicked row gets the cursor; an existing selection is kept.

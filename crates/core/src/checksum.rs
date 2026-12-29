@@ -186,40 +186,147 @@ pub fn spawn_create(base: PathBuf, paths: Vec<PathBuf>, algo: Algo) -> Arc<Job> 
     job
 }
 
-/// Parses "<hex>  <name>" / "<hex> *<name>" lines (as written by md5sum, sha256sum, ...). Other lines are ignored.
-pub fn parse_sums(text: &str) -> Vec<(String, String)> {
-    let mut out = vec![];
-    for line in text.lines() {
+/// What a checksum file says.
+#[derive(Debug, Default, PartialEq)]
+pub struct Sums {
+    /// (hash in lower case, file name)
+    pub entries: Vec<(String, String)>,
+    /// numbers (from 1) of the lines that are neither checksums, comments nor empty
+    pub unread: Vec<usize>,
+}
+
+/// Parses "<hex>  <name>" / "<hex> *<name>" lines (as written by md5sum, sha256sum, ...) and the BSD style
+/// "SHA256 (<name>) = <hex>".
+pub fn parse_sums(text: &str) -> Sums {
+    let mut out = Sums::default();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for (i, line) in text.lines().enumerate() {
         let line = line.trim_end_matches('\r');
-        let Some((hash, rest)) = line.split_once(' ') else {
-            continue;
-        };
-        if hash.is_empty()
-            || !hash.chars().all(|c| c.is_ascii_hexdigit())
-            || Algo::from_hex_len(hash.len()).is_none()
-        {
+        if line.trim().is_empty() || line.starts_with(['#', ';']) {
             continue;
         }
-        let name = rest
-            .strip_prefix(' ')
-            .or_else(|| rest.strip_prefix('*'))
-            .unwrap_or(rest);
-        if !name.is_empty() {
-            out.push((hash.to_ascii_lowercase(), name.to_string()));
+        match parse_line(line) {
+            Some(e) => out.entries.push(e),
+            None => out.unread.push(i + 1),
         }
     }
     out
 }
 
-/// Text for a checksum file.
+fn parse_line(line: &str) -> Option<(String, String)> {
+    // a backslash in front of the line: the name is escaped
+    let (escaped, line) = match line.strip_prefix('\\') {
+        Some(l) => (true, l),
+        None => (false, line),
+    };
+    let (hash, name) = gnu_line(line).or_else(|| bsd_line(line))?;
+    let name = if escaped {
+        unescape(name)?
+    } else {
+        name.to_string()
+    };
+    (!name.is_empty()).then(|| (hash.to_ascii_lowercase(), name))
+}
+
+fn hash_algo(hash: &str) -> Option<Algo> {
+    let hex = hash.bytes().all(|c| c.is_ascii_hexdigit());
+    Algo::from_hex_len(hash.len()).filter(|_| hex)
+}
+
+fn gnu_line(line: &str) -> Option<(&str, &str)> {
+    let (hash, rest) = line.split_once(' ')?;
+    hash_algo(hash)?;
+    let name = rest
+        .strip_prefix(' ')
+        .or_else(|| rest.strip_prefix('*'))
+        .unwrap_or(rest);
+    Some((hash, name))
+}
+
+/// "SHA256 (name) = hex" (BSD, `sha256sum --tag`) or "SHA256(name)= hex" (openssl).
+fn bsd_line(line: &str) -> Option<(&str, &str)> {
+    let (algo, rest) = line.split_once('(')?;
+    let (name, hash) = rest.rsplit_once(')')?;
+    let hash = hash.trim_start().strip_prefix('=')?.trim();
+    let algo = match algo.trim_end() {
+        "MD5" => Algo::Md5,
+        "SHA1" => Algo::Sha1,
+        "SHA256" | "SHA2-256" => Algo::Sha256,
+        "SHA512" | "SHA2-512" => Algo::Sha512,
+        _ => return None, // others have hashes of the same lengths
+    };
+    (hash_algo(hash) == Some(algo)).then_some((hash, name))
+}
+
+/// Undoes the escaping of `sha256sum`; `None` when it is not valid.
+fn unescape(name: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut it = name.chars();
+    while let Some(c) = it.next() {
+        out.push(match c {
+            '\\' => match it.next()? {
+                '\\' => '\\',
+                'n' => '\n',
+                'r' => '\r',
+                _ => return None,
+            },
+            c => c,
+        });
+    }
+    Some(out)
+}
+
+/// Text for a checksum file, like `sha256sum` writes it: a name with a backslash or a line break is escaped, and a
+/// backslash in front of the line says so.
 pub fn format_sums(lines: &[Line]) -> String {
     lines
         .iter()
         .filter_map(|l| match &l.outcome {
+            Outcome::Hash(h) if l.name.contains(['\\', '\n', '\r']) => {
+                let name = l
+                    .name
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
+                Some(format!("\\{h}  {name}\n"))
+            }
             Outcome::Hash(h) => Some(format!("{h}  {}\n", l.name)),
             _ => None,
         })
         .collect()
+}
+
+/// The report about lines that were not understood: a file listed there was not checked.
+fn unread_lines(sumfile: &Path, unread: &[usize]) -> Line {
+    let mut which: Vec<String> = unread.iter().take(10).map(usize::to_string).collect();
+    if unread.len() > which.len() {
+        which.push("...".into());
+    }
+    Line {
+        name: sumfile
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        outcome: Outcome::Error(format!(
+            "{} line(s) not understood, so not checked: line {}",
+            unread.len(),
+            which.join(", ")
+        )),
+    }
+}
+
+/// The file that `name` in a checksum file in `dir` stands for. Windows programs write `sub\file`; a backslash may also
+/// belong to the name, so that comes first.
+fn listed_file(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    if name.contains('\\') && std::fs::symlink_metadata(&path).is_err() {
+        let other = dir.join(name.replace('\\', "/"));
+        if other.exists() {
+            return other;
+        }
+    }
+    path
 }
 
 /// Verifies the files listed in `sumfile` (names are relative to the checksum file's folder).
@@ -227,13 +334,13 @@ pub fn spawn_verify(sumfile: PathBuf) -> Arc<Job> {
     let job = Arc::new(Job::default());
     let j = job.clone();
     let dir = sumfile.parent().map(Path::to_path_buf).unwrap_or_default();
-    let entries = std::fs::read(&sumfile)
+    let Sums { entries, unread } = std::fs::read(&sumfile)
         .map(|b| parse_sums(&String::from_utf8_lossy(&b)))
         .unwrap_or_default();
     job.total.store(
         entries
             .iter()
-            .filter_map(|(_, n)| std::fs::metadata(dir.join(n)).ok())
+            .filter_map(|(_, n)| std::fs::metadata(listed_file(&dir, n)).ok())
             .map(|m| m.len())
             .sum(),
         Relaxed,
@@ -243,13 +350,16 @@ pub fn spawn_verify(sumfile: PathBuf) -> Arc<Job> {
             name: sumfile.display().to_string(),
             outcome: Outcome::Error("no checksums found in this file".into()),
         });
+    } else if !unread.is_empty() {
+        let line = unread_lines(&sumfile, &unread);
+        j.results.lock().unwrap().push(line);
     }
     std::thread::spawn(move || {
         for (hash, name) in entries {
             if j.cancel.load(Relaxed) {
                 break;
             }
-            let path = dir.join(&name);
+            let path = listed_file(&dir, &name);
             let outcome = if !path.exists() {
                 Outcome::Missing
             } else {
@@ -353,6 +463,8 @@ mod tests {
     fn parse() {
         let t = "# comment\nBA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *dir/a b.txt\nnothex  file\n900150983cd24fb0d6963f7d28e17f72  c\r\n";
         let p = parse_sums(t);
+        assert_eq!(p.unread, [3], "`nothex  file`");
+        let p = p.entries;
         assert_eq!(p.len(), 2);
         assert_eq!(
             p[0],
@@ -362,5 +474,85 @@ mod tests {
             )
         );
         assert_eq!(p[1].1, "c");
+    }
+
+    #[test]
+    fn parses_bom_bsd_style_and_escaped_names() {
+        let h = "900150983cd24fb0d6963f7d28e17f72";
+        let sha = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        let t = format!(
+            "\u{feff}{h}  first\n\\{h}  a\\\\b\\nc\nMD5 (x (1).txt) = {h}\nSHA2-256(y)= {sha}\n\n; note\n"
+        );
+        let p = parse_sums(&t);
+        assert_eq!(p.unread, [0; 0]);
+        let names: Vec<_> = p.entries.iter().map(|e| e.1.as_str()).collect();
+        assert_eq!(names, ["first", "a\\b\nc", "x (1).txt", "y"]);
+        assert_eq!(p.entries[3].0, sha.to_ascii_lowercase());
+        // another algorithm with hashes of the same length, a bad escape
+        let t = format!("SHA3-256 (y) = {sha}\n\\{h}  a\\q\n");
+        assert_eq!(parse_sums(&t).unread, [1, 2]);
+    }
+
+    /// Odd names survive writing and reading; `sha256sum` agrees with the format.
+    #[test]
+    fn odd_names_round_trip() {
+        let hash = "900150983cd24fb0d6963f7d28e17f72";
+        let names = ["plain", "a\\b", "two\nlines", "cr\r", " lead", "*star"];
+        let lines = names.map(|n| Line {
+            name: n.into(),
+            outcome: Outcome::Hash(hash.into()),
+        });
+        let text = format_sums(&lines);
+        assert!(text.contains(&format!("\\{hash}  a\\\\b\n")));
+        let p = parse_sums(&text);
+        assert_eq!(p.unread, [0; 0]);
+        let back: Vec<_> = p.entries.iter().map(|e| e.1.as_str()).collect();
+        assert_eq!(back, names);
+    }
+
+    /// A line that is not understood must not end in "all OK".
+    #[test]
+    fn verify_reports_lines_it_cannot_read() {
+        let d = std::env::temp_dir().join(format!("wc_unread_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a"), "abc").unwrap();
+        let t = "900150983cd24fb0d6963f7d28e17f72  a\ngarbage\n";
+        std::fs::write(d.join("x.md5"), t).unwrap();
+        let v = spawn_verify(d.join("x.md5"));
+        wait(&v);
+        let r = v.results.lock().unwrap().clone();
+        assert!(matches!(&r[0].outcome, Outcome::Error(e) if e.contains("line 2")));
+        assert_eq!((r[1].name.as_str(), &r[1].outcome), ("a", &Outcome::Ok));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn names_from_windows() {
+        let d = std::env::temp_dir().join(format!("wincom_ck_win_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub/deep")).unwrap();
+        std::fs::write(d.join("sub/deep/f"), "abc").unwrap();
+        std::fs::write(d.join("a\\b"), "abc").unwrap();
+        std::fs::create_dir(d.join("a")).unwrap();
+        std::fs::write(d.join("a/b"), "other").unwrap();
+        let md5 = "900150983cd24fb0d6963f7d28e17f72"; // of "abc"
+        let text = format!("{md5} *sub\\deep\\f\r\n{md5} *a\\b\r\n{md5} *sub\\none\r\n");
+        std::fs::write(d.join("x.md5"), text).unwrap();
+        let j = spawn_verify(d.join("x.md5"));
+        while !j.finished.load(Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let lines = j.results.lock().unwrap().clone();
+        let got: Vec<_> = lines.iter().map(|l| (&*l.name, &l.outcome)).collect();
+        assert_eq!(
+            got,
+            [
+                ("sub\\deep\\f", &Outcome::Ok),
+                ("a\\b", &Outcome::Ok), // the name itself goes first
+                ("sub\\none", &Outcome::Missing),
+            ]
+        );
+        assert_eq!(j.total.load(Relaxed), 6);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

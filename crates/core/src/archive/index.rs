@@ -176,13 +176,11 @@ pub(crate) struct Builder {
     shown: HashSet<(usize, String)>,
 }
 
-/// Why `path` must not be extracted (or `None` when it is fine), and its components.
+/// The components of `path`, or why it must not be extracted. An absolute path (`tar -P`) is taken from the top of the
+/// archive, as tar does it.
 fn split(path: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
     if path.contains(&0) {
         return Err("contains a NUL byte");
-    }
-    if path.first() == Some(&b'/') {
-        return Err("absolute path");
     }
     let comps: Vec<&[u8]> = path
         .split(|&b| b == b'/')
@@ -375,8 +373,9 @@ mod tests {
             .collect();
         assert_eq!(names, ["c.txt", "c.txt ~2"]);
         assert_eq!(ix.node(ix.lookup("a/b/c.txt ~2").unwrap()).raw(), b"c.txt");
-        assert_eq!(ix.rejected.len(), 4);
-        assert_eq!(ix.tree_size(ROOT), 3 + 5 + 1 + 1);
+        assert_eq!(ix.rejected.len(), 3);
+        assert_eq!(ix.tree_size(ROOT), 3 + 5 + 1 + 1 + 1);
+        assert!(ix.lookup("etc/passwd").is_some(), "taken from the top");
         let lossy = ix.lookup("f\u{FFFD}").unwrap();
         let exact = ix.lookup("f\u{FFFD} ~2").unwrap();
         assert_eq!(ix.node(lossy).raw(), b"f\xff");

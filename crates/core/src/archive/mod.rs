@@ -19,7 +19,7 @@ mod zip;
 pub use index::{Index, Kind, Node, ROOT};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -80,7 +80,10 @@ pub fn detect(path: &Path) -> Option<Format> {
         Codec::Bzip2
     } else if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
         Codec::Xz
-    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        // a frame without data: `pzstd` starts with one
+        || matches!(head, [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..])
+    {
         Codec::Zstd
     } else {
         Codec::Plain
@@ -92,7 +95,10 @@ pub fn detect(path: &Path) -> Option<Format> {
         &mut block,
     )
     .ok()?;
-    (n == 512 && tar::header_ok(&block)).then_some(Format::Tar(codec))
+    // a tar without any files is only zeros; so are other files, hence the look at the name
+    let empty =
+        || block.iter().all(|&b| b == 0) && looks_like_archive(&path.as_os_str().to_string_lossy());
+    (n == 512 && (tar::header_ok(&block) || empty())).then_some(Format::Tar(codec))
 }
 
 /// Reads until `buf` is full or the data ends.
@@ -117,11 +123,68 @@ fn decoder(codec: Codec, f: File) -> io::Result<Box<dyn Read>> {
         Codec::Gzip => Box::new(flate2::read::MultiGzDecoder::new(r)),
         Codec::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(r)),
         Codec::Xz => Box::new(lzma_rust2::XzReader::new(r, true)),
-        Codec::Zstd => Box::new(
-            ruzstd::decoding::StreamingDecoder::new(r)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?,
-        ),
+        Codec::Zstd => Box::new(Zstd {
+            r,
+            frame: ruzstd::decoding::FrameDecoder::new(),
+            started: false,
+        }),
     })
+}
+
+/// Zstandard data: any number of frames one after another (`pzstd` makes many, and files can simply be joined).
+struct Zstd {
+    r: BufReader<File>,
+    frame: ruzstd::decoding::FrameDecoder,
+    started: bool,
+}
+
+impl Zstd {
+    /// Goes to the next frame with data; false at the end of the file.
+    fn next_frame(&mut self) -> io::Result<bool> {
+        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+        loop {
+            if self.r.fill_buf()?.is_empty() {
+                return Ok(false);
+            }
+            match self.frame.init(&mut self.r) {
+                Ok(()) => return Ok(true),
+                // a frame with something else than data
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                    length,
+                    ..
+                })) => {
+                    let length = u64::from(length);
+                    if io::copy(&mut (&mut self.r).take(length), &mut io::sink())? < length {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                }
+                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
+            }
+        }
+    }
+}
+
+impl Read for Zstd {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.started && self.frame.can_collect() > 0 {
+                return self.frame.read(buf);
+            }
+            if !self.started || self.frame.is_finished() {
+                self.started = self.next_frame()?;
+                if !self.started {
+                    return Ok(0);
+                }
+            }
+            let one = ruzstd::decoding::BlockDecodingStrategy::UptoBlocks(1);
+            self.frame
+                .decode_blocks(&mut self.r, one)
+                .map_err(io::Error::other)?;
+        }
+    }
 }
 
 /// What identifies one state of an archive file: a change means the index must be read again.

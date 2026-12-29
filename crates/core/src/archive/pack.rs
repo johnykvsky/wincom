@@ -137,6 +137,7 @@ pub fn run(sources: &[PathBuf], dest: &Path, opts: &PackOptions, p: &Progress) {
         size,
         mtime: Some(SystemTime::now()),
         on_disk: false,
+        regular: true,
     };
     let (mut dst, mut replace) = (dest.to_path_buf(), false);
     match ops::place(&part, &mut dst, &mut replace, &o, p) {
@@ -157,17 +158,16 @@ fn walk(path: &Path, name: Vec<u8>, skip: &[&Path], out: &mut Vec<Item>, p: &Pro
     if p.cancelled() || skip.contains(&path) {
         return;
     }
-    let md = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) => return p.err(format!("{}: {e}", path.display())),
+    let Some(md) = p.attempt(path, || fs::symlink_metadata(path)) else {
+        return;
     };
     let ft = md.file_type();
     let what = if ft.is_dir() {
         What::Dir
     } else if ft.is_symlink() {
-        match fs::read_link(path) {
-            Ok(t) => What::Link(t),
-            Err(e) => return p.err(format!("{}: {e}", path.display())),
+        match p.attempt(path, || fs::read_link(path)) {
+            Some(t) => What::Link(t),
+            None => return,
         }
     } else if ft.is_file() {
         What::File
@@ -191,10 +191,7 @@ fn walk(path: &Path, name: Vec<u8>, skip: &[&Path], out: &mut Vec<Item>, p: &Pro
         mtime: md.modified().ok(),
     });
     if is_dir {
-        let mut children: Vec<_> = match fs::read_dir(path) {
-            Ok(rd) => rd.flatten().map(|e| e.file_name()).collect(),
-            Err(e) => return p.err(format!("{}: {e}", path.display())),
-        };
+        let mut children = ops::list_dir(path, p, " (some items not packed)");
         children.sort(); // the same archive for the same files
         for c in children {
             let mut n = name.clone();
@@ -239,22 +236,29 @@ impl Read for Feed<'_> {
     }
 }
 
-/// Opens a file to pack; `None` (reported, left out) when it cannot be opened.
-fn open<'a>(i: &Item, p: &'a Progress, exact: bool) -> Option<Feed<'a>> {
-    p.set_current(&i.disk);
-    match fs::File::open(&i.disk) {
-        Ok(f) => Some(Feed {
-            f,
-            p,
-            left: i.size,
-            exact,
-        }),
-        Err(e) => {
-            p.err(format!("{}: {e} - not packed", i.disk.display()));
-            p.bytes_done.fetch_add(i.size, Relaxed);
-            None
+/// Opens a file to pack; `None` (reported, left out) when it cannot be opened. Only here can it be tried again: later a
+/// part of it is in the archive already.
+fn open_file(i: &Item, p: &Progress) -> Option<fs::File> {
+    loop {
+        match fs::File::open(&i.disk) {
+            Ok(f) => return Some(f),
+            Err(e) if p.retry_or(&i.disk, &e, " - not packed") => {}
+            Err(_) => {
+                p.unwritten(i.size);
+                return None;
+            }
         }
     }
+}
+
+fn open<'a>(i: &Item, p: &'a Progress, exact: bool) -> Option<Feed<'a>> {
+    p.set_current(&i.disk);
+    Some(Feed {
+        f: open_file(i, p)?,
+        p,
+        left: i.size,
+        exact,
+    })
 }
 
 /// ZIP and 7z store names as UTF-8: other names are reported and left out.
@@ -265,7 +269,7 @@ fn utf8_name<'a>(i: &'a Item, p: &Progress) -> Option<&'a str> {
             "{}: the name is not valid UTF-8, which this format cannot store - not packed",
             i.disk.display()
         ));
-        p.bytes_done.fetch_add(i.size, Relaxed);
+        p.unwritten(i.size);
     }
     n
 }
@@ -305,7 +309,16 @@ fn zip(items: &[Item], part: &Path, opts: &PackOptions, p: &Progress) -> io::Res
         }
         match &i.what {
             What::Dir => w.add_directory(format!("{name}/"), o).map_err(to_io)?,
-            What::Link(t) => w.add_symlink(name, t.to_string_lossy(), o).map_err(to_io)?,
+            What::Link(t) => {
+                let Some(t) = t.to_str() else {
+                    p.err(format!(
+                        "{}: the link's target is not valid UTF-8, which this format cannot store - not packed",
+                        i.disk.display()
+                    ));
+                    continue;
+                };
+                w.add_symlink(name, t, o).map_err(to_io)?
+            }
             What::File => {
                 let Some(mut f) = open(i, p, false) else {
                     continue;
@@ -458,9 +471,7 @@ fn sevenz(items: &[Item], part: &Path, opts: &PackOptions, p: &Progress) -> io::
             }
             What::File => {
                 // a file that cannot be opened is left out here, before its block is written
-                if let Err(e) = fs::File::open(&i.disk) {
-                    p.err(format!("{}: {e} - not packed", i.disk.display()));
-                    p.bytes_done.fetch_add(i.size, Relaxed);
+                if open_file(i, p).is_none() {
                     continue;
                 }
                 if !batch.is_empty()
@@ -554,6 +565,33 @@ mod tests {
             .set_modified(t)
             .unwrap();
         src
+    }
+
+    /// ZIP cannot store such a link: it is reported, not changed into a link to somewhere else.
+    #[test]
+    fn a_link_to_an_odd_name_is_not_changed() {
+        let d = tmp("p_oddlink");
+        let link = d.join("link");
+        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(b"to\xff"), &link).unwrap();
+        for format in PackFormat::ALL {
+            let file = d.join(format!("a{}", format.extension()));
+            let p = Progress::new(Policy::Ask);
+            run(std::slice::from_ref(&link), &file, &opts(format, None), &p);
+            let errors = p.errors.lock().unwrap().clone();
+            if format == PackFormat::Zip {
+                assert!(errors[0].contains("not valid UTF-8"), "{errors:?}");
+                assert!(Archive::open(&file).unwrap().index.is_empty());
+                continue;
+            }
+            assert!(errors.is_empty(), "{format:?} {errors:?}");
+            let out = d.join(format!("out{}", format.extension()));
+            fs::create_dir(&out).unwrap();
+            let a = Archive::open(&file).unwrap();
+            extract::run(&a, a.index.children(crate::archive::ROOT), &out, &p);
+            let to = fs::read_link(out.join("link")).unwrap();
+            assert_eq!(to.as_os_str().as_bytes(), b"to\xff", "{format:?}");
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     fn opts(format: PackFormat, pw: Option<&str>) -> PackOptions {
@@ -721,6 +759,69 @@ mod tests {
             assert!(!dest2.exists() && !ops::part_path(&dest2).exists(), "{f:?}");
         }
         fs::set_permissions(src.join("a.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_can_be_tried_again() {
+        use crate::ops::{tests::failure, OnFailure};
+        let d = tmp("p_retry");
+        let src = tree(&d);
+        let locked = src.join("a.txt");
+        for format in PackFormat::ALL {
+            for answer in [OnFailure::Retry, OnFailure::Skip] {
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+                let dest = d.join(format!("{answer:?}{}", format.extension()));
+                let p = Arc::new(Progress::interactive());
+                spawn(
+                    vec![src.clone()],
+                    dest.clone(),
+                    opts(format, None),
+                    p.clone(),
+                );
+                assert_eq!(failure(&p).path, locked);
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+                p.answer_failure(answer);
+                while !p.finished.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let again = answer == OnFailure::Retry;
+                let errors = p.errors.lock().unwrap().clone();
+                assert_eq!(errors.len(), !again as usize, "{format:?} {errors:?}");
+                let a = Archive::open(&dest).unwrap();
+                assert_eq!(a.index.lookup("proj/a.txt").is_some(), again);
+                assert!(a.index.lookup("proj/sub/b.bin").is_some());
+                assert_eq!(p.bytes_done.load(Relaxed), p.bytes_total.load(Relaxed));
+            }
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The rest of a folder must not be missing from the archive without a word.
+    #[test]
+    fn a_folder_that_stops_being_readable_is_noticed() {
+        use crate::ops::{tests::with_broken_listing, OnFailure};
+        let d = tmp("p_listing");
+        let src = tree(&d);
+        for answer in [OnFailure::Retry, OnFailure::Skip] {
+            let dest = d.join(format!("{answer:?}.zip"));
+            let errors = with_broken_listing(1, answer, |p| {
+                run(
+                    std::slice::from_ref(&src),
+                    &dest,
+                    &opts(PackFormat::Zip, None),
+                    p,
+                )
+            });
+            let a = Archive::open(&dest).unwrap();
+            let packed = a.index.children(a.index.lookup("proj").unwrap()).len();
+            if answer == OnFailure::Retry {
+                assert_eq!((packed, errors.len()), (3, 0), "{errors:?}");
+            } else {
+                assert_eq!((packed, errors.len()), (1, 1), "{errors:?}");
+                assert!(errors[0].contains("some items not packed"));
+            }
+        }
         let _ = fs::remove_dir_all(&d);
     }
 

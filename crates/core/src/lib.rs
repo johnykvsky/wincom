@@ -8,6 +8,7 @@ pub mod entry;
 pub mod filetype;
 pub mod fsx;
 pub mod links;
+mod locale;
 pub mod location;
 pub mod mask;
 pub mod openwith;
