@@ -111,7 +111,7 @@ settings, or bind `pack` to another key.
 | F9, Ctrl+Shift+T | Open a terminal in the current folder | `terminal` |
 | Ctrl+Shift+Q | Operations queue | `operations` |
 | Enter, Esc | Close the operations window | *fixed* |
-| F10 | Quit | `quit` |
+| F10 | Quit (asks first, see `confirm_quit` in SETTINGS.md) | `quit` |
 | Alt+F4 | Window manager close: minimizes to the tray when the tray is on | *fixed* |
 
 ## Dialogs

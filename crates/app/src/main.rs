@@ -680,6 +680,16 @@ impl App {
         }
     }
 
+    /// F10 and the Exit buttons, which are easy to hit by accident: asks first. While operations run, `quit`
+    /// has its own warning, and one question is enough.
+    fn ask_quit(&mut self, ctx: &egui::Context) {
+        if self.cfg.confirm_quit && !self.queue.active() && self.stopping.is_none() {
+            self.modal = Some(Modal::Quit);
+        } else {
+            self.quit(ctx);
+        }
+    }
+
     fn quit(&mut self, ctx: &egui::Context) {
         if self.stopping.is_some() {
             return; // already on the way out
@@ -1082,7 +1092,7 @@ impl eframe::App for App {
         }
         if let Some(a) = menu_pick {
             if a == Action::Quit {
-                self.quit(&ctx);
+                self.ask_quit(&ctx);
             } else {
                 self.action(a);
             }
@@ -1105,7 +1115,7 @@ impl eframe::App for App {
         });
         if let Some(a) = btn_pick {
             if a == Action::Quit {
-                self.quit(&ctx);
+                self.ask_quit(&ctx);
             } else {
                 self.action(a);
             }

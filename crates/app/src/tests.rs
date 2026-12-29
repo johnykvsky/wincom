@@ -415,8 +415,13 @@ fn enter_on_no_does_not_delete() {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                got =
-                    dialogs::ask_delete(ui.ctx(), "Delete", "Delete it?", key == Some(Key::Enter));
+                got = dialogs::ask(
+                    ui.ctx(),
+                    "Delete",
+                    "Delete it?",
+                    key == Some(Key::Enter),
+                    true,
+                );
             });
             out.textures_delta.clear();
         }
@@ -619,7 +624,7 @@ fn dialogs_keep_focus_and_clicks() {
                 let cx = ui.ctx();
                 match which {
                     "none" => {}
-                    "delete" => drop(dialogs::ask_delete(cx, "Delete", "Delete it?", false)),
+                    "delete" => drop(dialogs::ask(cx, "Delete", "Delete it?", false, true)),
                     "props" => drop(props.show(cx, false)),
                     "checksum" => drop(sums.show(cx, &pal, false)),
                     "rename" => drop(ren.show(cx, 14.0, false)),
@@ -855,6 +860,56 @@ fn quit_from_the_tray_shows_its_warning() {
     commands.send(tray::Cmd::Quit).unwrap();
     pass(&mut app, &ctx, false);
     assert!(app.stopping.is_some());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// F10 asks; Escape stays, Enter exits. F2 (the delete question's "Add to queue") means nothing here.
+#[test]
+fn f10_asks_before_it_quits() {
+    let d = tmp("ask_quit");
+    let ctx = egui::Context::default();
+    let (mut app, _commands) = app_in(&d, &ctx);
+    let press = |app: &mut App, key: Option<Key>| {
+        let events = key.map(|key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
+        let raw = egui::RawInput {
+            events: events.into_iter().collect(),
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+        out.textures_delta.clear();
+    };
+    let asking = |app: &App| matches!(app.modal, Some(Modal::Quit));
+    press(&mut app, None);
+    press(&mut app, Some(Key::F10));
+    assert!(asking(&app) && !app.quitting, "it only asks");
+    press(&mut app, Some(Key::F2));
+    assert!(asking(&app) && !app.quitting);
+    press(&mut app, Some(Key::Escape));
+    assert!(app.modal.is_none() && !app.quitting, "Escape stays");
+    press(&mut app, Some(Key::F10));
+    press(&mut app, None);
+    press(&mut app, Some(Key::Enter));
+    assert!(app.quitting, "Enter exits");
+
+    app.quitting = false;
+    app.cfg.confirm_quit = false;
+    press(&mut app, Some(Key::F10));
+    assert!(app.quitting && app.modal.is_none(), "switched off");
+
+    // running operations have their own warning: not two questions in a row
+    app.quitting = false;
+    app.cfg.confirm_quit = true;
+    copy_with_question(&mut app, &d);
+    app.ask_quit(&ctx);
+    assert!(matches!(app.modal, Some(Modal::Message { .. })) && !app.quitting);
+    app.queue.cancel_all();
     let _ = std::fs::remove_dir_all(&d);
 }
 

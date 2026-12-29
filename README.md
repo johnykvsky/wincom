@@ -150,6 +150,7 @@ archive) opens any of them as an archive. The format is recognised by the file's
 ## System tray and quick search
 - **Tray** (`tray = true`): a tray icon (StatusNotifierItem - KDE, Cinnamon, XFCE, GNOME with AppIndicator). The window's close
   button hides the window to the tray; click the icon to show/hide it, or use its menu. **F10 / File → Exit / tray → Quit** really quit.
+  F10 and Exit ask first; `confirm_quit = false` turns that off.
   If the desktop has no tray host, the close button simply exits. The hidden window comes back by itself when an operation
   has a question or a problem to report, or when the tray icon disappears.
   On Wayland a window cannot be hidden, so with the tray on wincom runs through XWayland there; without XWayland the

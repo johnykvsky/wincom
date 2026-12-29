@@ -54,6 +54,7 @@ Default `buttons`: `F3 View` (`view`), `F4 Edit` (`edit`), `F5 Copy` (`copy`), `
 | `space_moves_down` | bool | `false` | After Space selects or unselects an item, the cursor moves to the next item. When `false`, the cursor stays where it is. Insert always moves down. |
 | `clear_selection_after_copy` | bool | `false` | When a copy (F5) finishes without problems, the copied files and folders are unselected. When `false`, they stay selected. A copy that failed or skipped items keeps its selection, so you can try again. |
 | `confirm_delete` | bool | `true` | Ask before moving to trash (F8) or deleting permanently (Shift+F8). |
+| `confirm_quit` | bool | `true` | Ask before F10, File -> Exit or an Exit button quits. The tray menu and the window's close button do not ask. |
 | `hotlist` | list of strings | `["~", "/", "/tmp", "~/Downloads"]` | Folders offered by the hotlist (Ctrl+D). `~` means your home folder. |
 
 ### External programs
@@ -128,6 +129,7 @@ editor = "xdg-open"
 terminal_open = []
 terminal_run = []
 confirm_delete = true
+confirm_quit = true
 hotlist = ["~", "/", "/tmp", "~/Downloads"]
 toolbar = ["drives", "hotlist", "refresh", "|", "pack", "extract_archive", "|", "search", "multi_rename", "terminal", "|", "operations"]
 

@@ -48,6 +48,8 @@ pub(super) enum Modal {
         sources: Vec<PathBuf>,
         permanent: bool,
     },
+    /// "Exit wincom?" (F10)
+    Quit,
     Message {
         title: String,
         msg: String,
@@ -149,7 +151,7 @@ impl App {
                 sources,
                 permanent,
             } => {
-                let answer = ask_delete(ctx, title, msg, enter);
+                let answer = ask(ctx, title, msg, enter, true);
                 keep = answer == Confirm::Open;
                 if matches!(answer, Confirm::Yes | Confirm::Queue) {
                     let k = if *permanent {
@@ -158,6 +160,13 @@ impl App {
                         OpKind::Trash
                     };
                     self.start_op(k, std::mem::take(sources), None, answer == Confirm::Yes);
+                }
+            }
+            Modal::Quit => {
+                let answer = ask(ctx, "Exit", "Exit wincom?", enter, false);
+                keep = answer == Confirm::Open;
+                if answer == Confirm::Yes {
+                    self.quit(ctx);
                 }
             }
             Modal::Pack(d) => keep = self.show_pack(ctx, d, enter, esc),
@@ -405,7 +414,7 @@ impl App {
     }
 }
 
-/// The state of the delete question.
+/// The state of a yes/no question.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Confirm {
     Open,
@@ -414,10 +423,17 @@ pub(super) enum Confirm {
     Queue,
 }
 
-/// Draws the delete question. Enter means Yes, unless Tab went to another button: then it presses that one.
-pub(super) fn ask_delete(ctx: &egui::Context, title: &str, msg: &str, enter: bool) -> Confirm {
+/// Draws a yes/no question; `can_queue` adds "Add to queue". Enter means Yes, unless Tab went to another
+/// button: then it presses that one.
+pub(super) fn ask(
+    ctx: &egui::Context,
+    title: &str,
+    msg: &str,
+    enter: bool,
+    can_queue: bool,
+) -> Confirm {
     let key = |k| ctx.input(|i| i.key_pressed(k));
-    let (mut yes, mut no, mut queue) = (false, key(Key::Escape), key(Key::F2));
+    let (mut yes, mut no, mut queue) = (false, key(Key::Escape), can_queue && key(Key::F2));
     let shown = egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
@@ -428,13 +444,14 @@ pub(super) fn ask_delete(ctx: &egui::Context, title: &str, msg: &str, enter: boo
             ui.horizontal(|ui| {
                 yes = default_focused(ui, "Yes", enter, first);
                 let n = ui.button("No");
-                let q = ui.button("Add to queue (F2)");
                 no |= n.clicked();
-                queue |= q.clicked();
+                if can_queue {
+                    queue |= ui.button("Add to queue (F2)").clicked();
+                }
             });
         });
     hold(ctx, &shown);
-    // when in doubt, nothing is deleted
+    // when in doubt, nothing is done
     match (no, queue, yes) {
         (true, ..) => Confirm::No,
         (_, true, _) => Confirm::Queue,

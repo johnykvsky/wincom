@@ -53,6 +53,8 @@ pub struct Config {
     /// Empty = autodetect. Example: ["ghostty", "-e", "sh", "-c", "{cmd}"]
     pub terminal_run: Vec<String>,
     pub confirm_delete: bool,
+    /// Ask before F10 / Exit quits.
+    pub confirm_quit: bool,
     pub hotlist: Vec<String>,
     /// key combo -> action name. Empty string unbinds a default key.
     pub keys: BTreeMap<String, String>,
@@ -188,6 +190,7 @@ impl Default for Config {
             terminal_open: vec![],
             terminal_run: vec![],
             confirm_delete: true,
+            confirm_quit: true,
             hotlist: vec!["~".into(), "/".into(), "/tmp".into(), "~/Downloads".into()],
             keys: default_keys(),
             buttons: vec![

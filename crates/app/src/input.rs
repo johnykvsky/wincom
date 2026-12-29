@@ -78,7 +78,7 @@ impl App {
         }
         if let Some(&a) = self.keymap.by_key.get(&keys::combo(key, &m)) {
             if a == Action::Quit {
-                self.quit(ctx);
+                self.ask_quit(ctx);
             } else {
                 self.action(a);
             }
