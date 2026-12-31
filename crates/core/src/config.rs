@@ -4,8 +4,6 @@ use std::path::{Path, PathBuf};
 
 /// The settings file in [`config_dir`].
 pub const CONFIG_FILE: &str = "config.toml";
-/// The settings file of versions up to 0.0.19, converted once to [`CONFIG_FILE`].
-const OLD_CONFIG_FILE: &str = "config.json";
 
 /// Default command that opens a file or folder with the desktop's default application.
 pub const OPEN_CMD: &str = "xdg-open";
@@ -236,10 +234,6 @@ impl Config {
     pub fn load_from(path: &Path) -> (Config, Option<String>) {
         match std::fs::read_to_string(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let old = path.with_file_name(OLD_CONFIG_FILE);
-                if old.exists() {
-                    return Self::migrate(&old, path);
-                }
                 let c = Config::default();
                 let _ = crate::fsx::write_atomic(
                     path,
@@ -259,38 +253,6 @@ impl Config {
                 ),
             },
         }
-    }
-
-    /// Writes the settings of an old `config.json` to `path` and says so. The old file stays as a backup.
-    fn migrate(old: &Path, path: &Path) -> (Config, Option<String>) {
-        let converted = std::fs::read_to_string(old)
-            .map_err(|e| e.to_string())
-            .and_then(|json| {
-                let (toml, dropped) = json_to_toml(&json)?;
-                let cfg = Self::parse(&toml).map_err(|e| e.to_string())?;
-                Ok((cfg, toml, dropped))
-            });
-        let (cfg, toml, dropped) = match converted {
-            Ok(c) => c,
-            Err(e) => {
-                let msg = format!(
-                    "{}: {e}\nIt could not be converted to {CONFIG_FILE}. Using defaults.",
-                    old.display()
-                );
-                return (Config::default(), Some(msg));
-            }
-        };
-        let mut msg = match crate::fsx::write_atomic(path, toml.as_bytes()) {
-            Ok(()) => format!(
-                "Your settings are now in {}.\nThe old {OLD_CONFIG_FILE} is no longer used and was left as a backup.",
-                path.display()
-            ),
-            Err(e) => format!("{}: {e}\nStill using {OLD_CONFIG_FILE}.", path.display()),
-        };
-        if !dropped.is_empty() {
-            msg += &format!("\nUnknown settings left out: {}.", dropped.join(", "));
-        }
-        (cfg, Some(msg))
     }
 
     /// For "Reload settings": the file must be readable and valid, otherwise the error is returned and the
@@ -330,13 +292,7 @@ impl Config {
         // a file that cannot be read now (permissions, I/O error) must not be replaced by a one-key file
         let txt = match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // a new file here would hide the old settings for good
-                if path.with_file_name(OLD_CONFIG_FILE).exists() {
-                    return Err(fail(format!("{OLD_CONFIG_FILE} is not converted yet")));
-                }
-                String::new()
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(fail(e.to_string())),
         };
         let mut doc: toml_edit::DocumentMut = txt
@@ -354,25 +310,6 @@ impl Config {
         }
         crate::fsx::write_atomic(path, doc.to_string().as_bytes()).map_err(|e| fail(e.to_string()))
     }
-}
-
-/// Converts the text of an old config.json. Only settings that are in it are written, so the others keep
-/// following the defaults. Also returns the names of unknown settings, which are left out.
-fn json_to_toml(json: &str) -> Result<(String, Vec<String>), String> {
-    let given: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let cfg: Config = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let text = toml_edit::ser::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    let mut doc: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(|e: toml_edit::TomlError| e.to_string())?;
-    let dropped = given
-        .keys()
-        .filter(|k| !doc.contains_key(k))
-        .cloned()
-        .collect();
-    doc.retain(|k, _| given.contains_key(k));
-    Ok((doc.to_string(), dropped))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -621,42 +558,6 @@ mod tests {
         let c = Config::reload_from(&p).unwrap();
         assert!(!c.tray);
         assert!(!c.keys.contains_key("tray"));
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn old_json_settings_are_converted() {
-        let d = tmp("migrate");
-        let (old, p) = (d.join("config.json"), d.join("config.toml"));
-        let json = r#"{ "editor": "'/a b/ed' \"x\"", "show_hidden": true, "gone": 1, "toolbar": [],
-            "keys": { "Alt+F4": "", "F8": "", "F5": "move" },
-            "buttons": [{ "label": "F3 View", "action": "view" }], "terminal_run": ["sh", "{cmd}"] }"#;
-        std::fs::write(&old, json).unwrap();
-        let (c, msg) = Config::load_from(&p);
-        assert!(msg.unwrap().contains("left out: gone"));
-        assert_eq!(std::fs::read_to_string(&old).unwrap(), json, "a backup");
-        assert_eq!(c.editor, "'/a b/ed' \"x\"");
-        assert!(c.show_hidden && c.toolbar.is_empty());
-        assert_eq!(c.terminal_run, ["sh", "{cmd}"]);
-        assert_eq!((c.buttons.len(), &*c.buttons[0].action), (1, "view"));
-        assert_eq!(c.keys["F5"], "move");
-        assert!(!c.keys.contains_key("F8"), "an unbound key stays unbound");
-        let text = std::fs::read_to_string(&p).unwrap();
-        assert!(!text.contains("hotlist"), "only what was set: {text}");
-        let (again, msg) = Config::load_from(&p);
-        assert!(msg.is_none(), "converted only once");
-        assert_eq!(again.keys, c.keys);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn broken_json_settings_are_reported_and_not_hidden() {
-        let d = tmp("migrate_broken");
-        let p = d.join("config.toml");
-        std::fs::write(d.join("config.json"), "{ oops").unwrap();
-        assert!(Config::load_from(&p).1.unwrap().contains("Using defaults"));
-        assert!(Config::set_bool_at(&p, "show_hidden", true).is_err());
-        assert!(!p.exists(), "the next start tries again");
         let _ = std::fs::remove_dir_all(&d);
     }
 

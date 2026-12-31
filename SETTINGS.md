@@ -20,9 +20,6 @@ wincom keeps its settings in `~/.config/wincom/` (`$XDG_CONFIG_HOME/wincom` if t
 file holding only `editor = "subl"` is valid. Unknown keys are ignored. At startup, a file that can't be read or parsed is
 reported and the defaults are used for that session. The broken file is never overwritten.
 
-Versions up to 0.0.19 used `config.json`. If there is no `config.toml` yet, wincom converts the old file at startup, tells you,
-and leaves `config.json` as a backup. After that it is no longer read.
-
 ## Options
 
 ### Appearance
